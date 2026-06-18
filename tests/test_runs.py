@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from vuln_agent.config import load_config
+from vuln_agent.memory import MemoryStore
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, build_scope
 
@@ -24,10 +25,12 @@ def test_create_run_writes_metadata_and_config_snapshot(tmp_path: Path) -> None:
     assert (record.run_dir / "artifacts").is_dir()
     assert (record.run_dir / "metadata.json").is_file()
     assert (record.run_dir / "config.snapshot.json").is_file()
+    assert (record.run_dir / "run.db").is_file()
 
     metadata = load_run(record.run_id, config)
     assert metadata["target"] == "https://example.com"
     assert metadata["status"] == "initialized"
+    assert metadata["db_path"].endswith("run.db")
     assert metadata["scope"]["allowed_domains"] == ["example.com"]
     assert metadata["scope"]["allowed_ports"] == []
     assert metadata["scope"]["mode"] == "broad"
@@ -51,3 +54,17 @@ def test_create_run_writes_sanitized_config_snapshot(tmp_path: Path) -> None:
 
     assert "should-not-be-snapshotted" not in snapshot
     assert "<redacted>" in snapshot
+
+
+def test_load_run_reads_current_status_from_database(tmp_path: Path) -> None:
+    config = load_config(project_root=tmp_path)
+    scope = build_scope("https://example.com", config.safety)
+    record = create_run("https://example.com", config, scope=scope.to_dict())
+    store = MemoryStore(record.db_path)
+
+    store.update_run_status(record.run_id, "interrupted")
+
+    metadata = load_run(record.run_id, config)
+    assert metadata["status"] == "interrupted"
+    assert metadata["db_started_at"] == record.created_at
+    assert metadata["db_finished_at"] is None
