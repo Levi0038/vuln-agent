@@ -11,6 +11,7 @@ from vuln_agent import __version__
 from vuln_agent.config import load_config
 from vuln_agent.llm import LLMConfigError, check_llm_connection
 from vuln_agent.llm.client import api_key_display_value
+from vuln_agent.memory import MemoryStore
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, ScopeError, build_scope
 
@@ -117,7 +118,16 @@ def resume(
     table = Table(title="Run Metadata")
     table.add_column("Field", style="bold")
     table.add_column("Value")
-    for key in ("run_id", "target", "status", "created_at", "run_dir", "config_source"):
+    for key in (
+        "run_id",
+        "target",
+        "status",
+        "created_at",
+        "db_started_at",
+        "db_finished_at",
+        "run_dir",
+        "config_source",
+    ):
         table.add_row(key, str(metadata.get(key)))
     console.print(table)
     console.print("[yellow]Resume execution will be implemented in later stages.[/yellow]")
@@ -143,6 +153,52 @@ def report(
     report_path = Path(str(metadata["run_dir"])) / "report.md"
     console.print(f"Report output path: [bold]{report_path}[/bold]")
     console.print("[yellow]Report generation will be implemented in later stages.[/yellow]")
+
+
+@app.command("asset-scope")
+def asset_scope(
+    run_id: Annotated[str, typer.Argument(help="Run id that owns the asset.")],
+    asset_id: Annotated[int, typer.Argument(help="Asset id to update.")],
+    scope_status: Annotated[
+        str,
+        typer.Argument(help="New scope status: candidate, in_scope, or out_of_scope."),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+) -> None:
+    """Promote or exclude a discovered candidate asset."""
+
+    app_config = load_config(config)
+    db_path = app_config.runs_dir / run_id / "run.db"
+    if not db_path.exists():
+        console.print(f"[red]Run database not found: {db_path}[/red]")
+        raise typer.Exit(code=1)
+
+    store = MemoryStore(db_path)
+    store.initialize()
+    try:
+        store.update_asset_scope_status_for_run(run_id, asset_id, scope_status)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    asset = store.fetch_one(
+        """
+        SELECT id, host, ip, port, scheme, scope_status, source
+        FROM assets
+        WHERE id = ? AND run_id = ?
+        """,
+        (asset_id, run_id),
+    )
+
+    table = Table(title="Asset Scope Updated")
+    table.add_column("Field", style="bold")
+    table.add_column("Value")
+    for key in ("id", "host", "ip", "port", "scheme", "scope_status", "source"):
+        table.add_row(key, str(asset.get(key) if asset else None))
+    console.print(table)
 
 
 @app.command("llm-test")

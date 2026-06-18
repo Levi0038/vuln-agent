@@ -2,7 +2,7 @@
 
 `vuln-agent` is a Python command-line agent for authorized vulnerability discovery.
 
-The current implementation covers stages 0 and 1 of the development plan:
+The current implementation covers stages 0, 1, and 2 of the development plan:
 
 - Project package skeleton.
 - Typer-based CLI.
@@ -11,6 +11,7 @@ The current implementation covers stages 0 and 1 of the development plan:
 - Metadata and config snapshot files for each run.
 - LLM client configuration and connectivity test command.
 - Stage 1 safety boundaries: target normalization, scope generation, risk policy, and request rate limit metadata.
+- Stage 2 SQLite memory: per-run `run.db` with runs, targets, assets, endpoints, parameters, tool runs, observations, findings, and artifacts.
 
 ## Quick Start
 
@@ -18,6 +19,7 @@ The current implementation covers stages 0 and 1 of the development plan:
 python -m vuln_agent scan https://example.com --authorized
 python -m vuln_agent llm-test
 python -m vuln_agent resume <run_id>
+python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
 python -m vuln_agent report <run_id>
 python -m vuln_agent tools
 ```
@@ -27,7 +29,7 @@ Only scan targets that you own or are explicitly authorized to test.
 ## Safety Scope
 
 `scan` initializes a run only after authorization confirmation and records a safety scope in
-`runs/<run_id>/metadata.json`.
+`runs/<run_id>/metadata.json` and `runs/<run_id>/run.db`.
 
 ```yaml
 safety:
@@ -76,3 +78,30 @@ LLM_BASE_URL=https://api.openai.com/v1
 ```
 
 Use `python -m vuln_agent llm-test` to verify the API connection.
+
+## Run Memory
+
+Each initialized run contains:
+
+```text
+runs/<run_id>/
+  artifacts/
+  metadata.json
+  config.snapshot.json
+  run.db
+```
+
+`run.db` is a SQLite database. It stores the initial run and target immediately. The memory layer can
+append discovered assets, endpoints, parameters, tool outputs, observations, findings, and artifact
+references. Findings and artifacts can be linked back to the endpoint and tool run that produced
+them, and artifacts can also be linked to findings as evidence.
+
+Use `resume` to query the latest run status by `run_id`. It reads the current status from `run.db`
+when available.
+
+Discovered assets can be saved as `candidate` and later promoted or excluded:
+
+```bash
+python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
+python -m vuln_agent asset-scope <run_id> <asset_id> out_of_scope
+```
