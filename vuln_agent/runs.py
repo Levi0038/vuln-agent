@@ -17,6 +17,9 @@ class RunRecord:
     created_at: str
     run_dir: Path
     config_source: str | None
+    scope: dict[str, object] | None = None
+    risk_policy: dict[str, object] | None = None
+    rate_limit: dict[str, object] | None = None
 
 
 def make_run_id(now: datetime | None = None) -> str:
@@ -24,7 +27,13 @@ def make_run_id(now: datetime | None = None) -> str:
     return f"{timestamp}-{uuid4().hex[:8]}"
 
 
-def create_run(target: str, config: AppConfig) -> RunRecord:
+def create_run(
+    target: str,
+    config: AppConfig,
+    scope: dict[str, object] | None = None,
+    risk_policy: dict[str, object] | None = None,
+    rate_limit: dict[str, object] | None = None,
+) -> RunRecord:
     created_at = datetime.now(UTC).isoformat()
     run_id = make_run_id()
     run_dir = config.runs_dir / run_id
@@ -38,6 +47,9 @@ def create_run(target: str, config: AppConfig) -> RunRecord:
         created_at=created_at,
         run_dir=run_dir,
         config_source=str(config.source) if config.source else None,
+        scope=scope,
+        risk_policy=risk_policy,
+        rate_limit=rate_limit,
     )
 
     metadata = asdict(record)

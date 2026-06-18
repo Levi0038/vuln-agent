@@ -2,7 +2,7 @@
 
 `vuln-agent` is a Python command-line agent for authorized vulnerability discovery.
 
-The current implementation covers stage 0 of the development plan:
+The current implementation covers stages 0 and 1 of the development plan:
 
 - Project package skeleton.
 - Typer-based CLI.
@@ -10,6 +10,7 @@ The current implementation covers stage 0 of the development plan:
 - Per-scan run directory creation.
 - Metadata and config snapshot files for each run.
 - LLM client configuration and connectivity test command.
+- Stage 1 safety boundaries: target normalization, scope generation, risk policy, and request rate limit metadata.
 
 ## Quick Start
 
@@ -22,6 +23,34 @@ python -m vuln_agent tools
 ```
 
 Only scan targets that you own or are explicitly authorized to test.
+
+## Safety Scope
+
+`scan` initializes a run only after authorization confirmation and records a safety scope in
+`runs/<run_id>/metadata.json`.
+
+```yaml
+safety:
+  require_authorization_ack: true
+  discovery_mode: broad
+  candidate_assets_enabled: true
+  active_testing_requires_in_scope: true
+  allow_passive: true
+  allow_active: false
+  allow_intrusive: false
+  default_schemes:
+    - https
+    - http
+  default_ports: []
+  max_depth: null
+  max_requests_per_second: 2
+```
+
+The initial boundary is intentionally broad for discovery. It records the authorized root target,
+allows the root host plus subdomains as `in_scope`, and classifies newly discovered related assets
+as `candidate` for later filtering instead of immediately discarding them. By default ports are not
+restricted; set `default_ports` only when a run must be limited to specific ports. Active testing
+must still require `in_scope` assets unless the user explicitly expands authorization.
 
 ## LLM API Configuration
 

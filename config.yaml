@@ -8,9 +8,18 @@ scan:
 
 safety:
   require_authorization_ack: true
+  discovery_mode: broad
+  candidate_assets_enabled: true
+  active_testing_requires_in_scope: true
   allow_passive: true
   allow_active: false
   allow_intrusive: false
+  default_schemes:
+    - https
+    - http
+  default_ports: []
+  max_depth: null
+  max_requests_per_second: 2
 
 llm:
   provider: ${LLM_PROVIDER}

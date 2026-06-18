@@ -11,6 +11,11 @@ def test_load_default_config_when_file_missing(tmp_path: Path) -> None:
     assert config.source is None
     assert config.runs_dir == tmp_path / "runs"
     assert config.require_authorization_ack is True
+    assert config.safety["discovery_mode"] == "broad"
+    assert config.safety["candidate_assets_enabled"] is True
+    assert config.safety["max_depth"] is None
+    assert config.safety["max_requests_per_second"] == 2
+    assert config.safety["default_ports"] == []
 
 
 def test_load_config_merges_defaults(tmp_path: Path) -> None:

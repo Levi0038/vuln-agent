@@ -12,6 +12,7 @@ from vuln_agent.config import load_config
 from vuln_agent.llm import LLMConfigError, check_llm_connection
 from vuln_agent.llm.client import api_key_display_value
 from vuln_agent.runs import create_run, load_run
+from vuln_agent.safety import RateLimit, RiskPolicy, ScopeError, build_scope
 
 
 app = typer.Typer(
@@ -63,7 +64,21 @@ def scan(
         console.print("Re-run with [bold]--authorized[/bold] after confirming permission.")
         raise typer.Exit(code=2)
 
-    record = create_run(target=target, config=app_config)
+    try:
+        scope = build_scope(target, app_config.safety)
+        risk_policy = RiskPolicy.from_config(app_config.safety)
+        rate_limit = RateLimit.from_config(app_config.safety)
+    except (ScopeError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    record = create_run(
+        target=scope.target.normalized,
+        config=app_config,
+        scope=scope.to_dict(),
+        risk_policy=risk_policy.to_dict(),
+        rate_limit=rate_limit.to_dict(),
+    )
 
     table = Table(title="Scan Run Initialized")
     table.add_column("Field", style="bold")
@@ -71,6 +86,13 @@ def scan(
     table.add_row("run_id", record.run_id)
     table.add_row("target", record.target)
     table.add_row("status", record.status)
+    table.add_row("discovery_mode", scope.mode)
+    table.add_row("candidate_assets", "enabled" if scope.candidate_assets_enabled else "disabled")
+    table.add_row("allowed_domains", ", ".join(scope.allowed_domains) or "-")
+    table.add_row("allowed_ips", ", ".join(scope.allowed_ips) or "-")
+    table.add_row("allowed_schemes", ", ".join(scope.allowed_schemes) or "-")
+    table.add_row("port_policy", "any" if not scope.allowed_ports else "restricted")
+    table.add_row("max_rps", str(rate_limit.max_requests_per_second))
     table.add_row("run_dir", str(record.run_dir))
     console.print(table)
 
@@ -83,7 +105,7 @@ def resume(
         typer.Option("--config", "-c", help="Path to config.yaml."),
     ] = None,
 ) -> None:
-    """Load an existing run and show its current stage-0 metadata."""
+    """Load an existing run and show its current metadata."""
 
     app_config = load_config(config)
     try:
@@ -169,7 +191,7 @@ def llm_test(
 
 @app.command()
 def tools() -> None:
-    """List stage-0 tool registry status."""
+    """List tool registry status."""
 
     table = Table(title="Registered Tools")
     table.add_column("Tool")

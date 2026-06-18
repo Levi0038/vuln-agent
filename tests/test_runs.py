@@ -2,12 +2,22 @@ from pathlib import Path
 
 from vuln_agent.config import load_config
 from vuln_agent.runs import create_run, load_run
+from vuln_agent.safety import RateLimit, RiskPolicy, build_scope
 
 
 def test_create_run_writes_metadata_and_config_snapshot(tmp_path: Path) -> None:
     config = load_config(project_root=tmp_path)
+    scope = build_scope("https://example.com", config.safety)
+    risk_policy = RiskPolicy.from_config(config.safety)
+    rate_limit = RateLimit.from_config(config.safety)
 
-    record = create_run("https://example.com", config)
+    record = create_run(
+        "https://example.com",
+        config,
+        scope=scope.to_dict(),
+        risk_policy=risk_policy.to_dict(),
+        rate_limit=rate_limit.to_dict(),
+    )
 
     assert record.status == "initialized"
     assert record.run_dir.exists()
@@ -18,6 +28,14 @@ def test_create_run_writes_metadata_and_config_snapshot(tmp_path: Path) -> None:
     metadata = load_run(record.run_id, config)
     assert metadata["target"] == "https://example.com"
     assert metadata["status"] == "initialized"
+    assert metadata["scope"]["allowed_domains"] == ["example.com"]
+    assert metadata["scope"]["allowed_ports"] == []
+    assert metadata["scope"]["mode"] == "broad"
+    assert metadata["scope"]["candidate_assets_enabled"] is True
+    assert metadata["scope"]["active_testing_requires_in_scope"] is True
+    assert metadata["scope"]["port_policy"] == "any"
+    assert metadata["risk_policy"]["allow_passive"] is True
+    assert metadata["rate_limit"]["max_requests_per_second"] == 2.0
 
 
 def test_create_run_writes_sanitized_config_snapshot(tmp_path: Path) -> None:

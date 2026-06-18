@@ -21,9 +21,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "safety": {
         "require_authorization_ack": True,
+        "discovery_mode": "broad",
+        "candidate_assets_enabled": True,
+        "active_testing_requires_in_scope": True,
         "allow_passive": True,
         "allow_active": False,
         "allow_intrusive": False,
+        "default_schemes": ["https", "http"],
+        "default_ports": [],
+        "max_depth": None,
+        "max_requests_per_second": 2,
     },
     "llm": {
         "provider": "openai",
@@ -73,6 +80,10 @@ class AppConfig:
                 DEFAULT_CONFIG["safety"]["require_authorization_ack"],
             )
         )
+
+    @property
+    def safety(self) -> dict[str, Any]:
+        return dict(self.data.get("safety", DEFAULT_CONFIG["safety"]))
 
     @property
     def llm(self) -> dict[str, Any]:
