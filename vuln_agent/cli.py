@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from vuln_agent import __version__
+from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
 from vuln_agent.config import load_config
 from vuln_agent.llm import LLMConfigError, check_llm_connection
 from vuln_agent.llm.client import api_key_display_value
@@ -395,6 +396,99 @@ def recon(
             execution.result.message or "-",
             str(execution.tool_run_id),
         )
+    console.print(table)
+
+
+@app.command()
+def crawl(
+    run_id: Annotated[str, typer.Argument(help="Run id to crawl for endpoints and parameters.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    external_tools: Annotated[
+        bool,
+        typer.Option("--external-tools", help="Also run optional external crawlers such as katana."),
+    ] = False,
+) -> None:
+    """Run stage 5 endpoint and parameter discovery tools."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    target_url = str(metadata["target"])
+    db_path = Path(str(metadata["db_path"]))
+    store = MemoryStore(db_path)
+    store.initialize()
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope_from_metadata(metadata),
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=store,
+        risk_policy=RiskPolicy.from_config(app_config.safety),
+    )
+
+    tool_inputs = [("site_crawl", {"url": target_url})]
+    if external_tools:
+        tool_inputs.append(("katana", {"url": target_url, "depth": 2}))
+        tool_inputs.append(("swagger_probe", {"url": target_url}))
+        tool_inputs.append(("playwright_crawl", {"url": target_url}))
+
+    table = Table(title="Crawl Results")
+    table.add_column("Tool")
+    table.add_column("Status")
+    table.add_column("Error")
+    table.add_column("Message")
+    table.add_column("Tool Run")
+    for tool_name, tool_input in tool_inputs:
+        execution = executor.execute(tool_name, tool_input, context)
+        table.add_row(
+            tool_name,
+            execution.result.status.value,
+            execution.result.error_type.value if execution.result.error_type else "-",
+            execution.result.message or "-",
+            str(execution.tool_run_id),
+        )
+    console.print(table)
+
+
+@app.command()
+def surface(
+    run_id: Annotated[str, typer.Argument(help="Run id to model attack surface for.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+) -> None:
+    """Build and persist an attack surface model from discovered endpoints and parameters."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    observation_id = persist_attack_surface(store, run_id)
+    surface_model = build_attack_surface(store, run_id)
+
+    table = Table(title="Attack Surface")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("observation_id", str(observation_id))
+    table.add_row("endpoint_count", str(surface_model["endpoint_count"]))
+    table.add_row("parameter_count", str(surface_model["parameter_count"]))
+    for category, count in compact_surface_for_table(surface_model):
+        table.add_row(category, str(count))
     console.print(table)
 
 

@@ -98,7 +98,7 @@ def test_nmap_parses_xml_and_persists_open_ports(tmp_path: Path, monkeypatch) ->
 
 def test_external_tools_report_missing_binary(tmp_path: Path, monkeypatch) -> None:
     _, _, context, executor = make_context(tmp_path)
-    monkeypatch.setattr(external, "find_executable", lambda name: None)
+    monkeypatch.setattr(external, "find_pd_httpx", lambda: None)
 
     execution = executor.execute("pd_httpx", {"url": "https://example.com"}, context)
 

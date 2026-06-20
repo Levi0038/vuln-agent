@@ -205,6 +205,9 @@ class ToolExecutor:
                     status_code=endpoint.get("status_code"),
                     source=tool_name,
                 )
+        for parameter in result.output.get("parameters", []):
+            if isinstance(parameter, dict):
+                self._insert_parameter(tool_name, parameter, context)
         for observation in result.output.get("observations", []):
             if isinstance(observation, dict):
                 self.store.insert_observation(
@@ -251,6 +254,45 @@ class ToolExecutor:
             service=asset.get("service"),
             title=asset.get("title"),
             tech=asset.get("tech") if isinstance(asset.get("tech"), dict) else None,
+        )
+
+    def _insert_parameter(
+        self,
+        tool_name: str,
+        parameter: dict[str, Any],
+        context: ToolCallContext,
+    ) -> None:
+        url = parameter.get("url")
+        name = parameter.get("name")
+        if not url or not name:
+            return
+        method = str(parameter.get("method", "GET")).upper()
+        endpoint = self.store.fetch_one(
+            """
+            SELECT id
+            FROM endpoints
+            WHERE run_id = ? AND method = ? AND url = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (context.run_id, method, str(url)),
+        )
+        endpoint_id = None
+        if endpoint:
+            endpoint_id = int(endpoint["id"])
+        else:
+            endpoint_id = self.store.insert_endpoint(
+                run_id=context.run_id,
+                method=method,
+                url=str(url),
+                source=tool_name,
+            )
+        self.store.insert_parameter(
+            endpoint_id=endpoint_id,
+            name=str(name),
+            location=str(parameter.get("location", "query")),
+            sample_value=parameter.get("sample_value"),
+            inferred_type=parameter.get("inferred_type"),
         )
 
     def _classify_asset(self, asset: dict[str, Any], context: ToolCallContext) -> str:

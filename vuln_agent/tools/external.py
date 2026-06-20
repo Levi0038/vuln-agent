@@ -131,6 +131,9 @@ def find_pd_httpx() -> str | None:
     configured = os.getenv("PD_HTTPX_PATH")
     if configured and Path(configured).is_file():
         return configured
+    bundled = Path("D:/ctf/tools/web/projectdiscovery/httpx/pd-httpx.exe")
+    if bundled.is_file():
+        return str(bundled)
     return find_executable("pd-httpx") or find_executable("httpx")
 
 
@@ -140,6 +143,8 @@ def run_command(command: list[str], timeout_seconds: int) -> subprocess.Complete
             command,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             check=False,
         )

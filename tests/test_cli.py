@@ -55,6 +55,10 @@ def test_tools_command_lists_registered_tools() -> None:
     assert "active_scope_check" in result.output
     assert "web_probe" in result.output
     assert "robots_probe" in result.output
+    assert "site_crawl" in result.output
+    assert "katana" in result.output
+    assert "swagger_probe" in result.output
+    assert "playwright_crawl" in result.output
 
 
 def test_tool_run_command_executes_and_records_result(tmp_path: Path) -> None:
@@ -125,5 +129,56 @@ def test_recon_command_runs_basic_tools_for_run(tmp_path: Path) -> None:
             (record.run_id,),
         )
         assert tool_run_count["count"] == 4
+    finally:
+        server.shutdown()
+
+
+def test_crawl_and_surface_commands_run_for_run(tmp_path: Path) -> None:
+    server, target_url = start_server()
+    try:
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+            encoding="utf-8",
+        )
+        config = load_config(config_path, project_root=tmp_path)
+        scope = build_scope(target_url, config.safety)
+        record = create_run(target_url, config, scope=scope.to_dict())
+        store = MemoryStore(record.db_path)
+
+        runner = CliRunner()
+        crawl_result = runner.invoke(
+            app,
+            [
+                "crawl",
+                record.run_id,
+                "--config",
+                str(config_path),
+            ],
+        )
+        surface_result = runner.invoke(
+            app,
+            [
+                "surface",
+                record.run_id,
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert crawl_result.exit_code == 0
+        assert "site_crawl" in crawl_result.output
+        assert surface_result.exit_code == 0
+        assert "Attack Surface" in surface_result.output
+        endpoint_count = store.fetch_one(
+            "SELECT COUNT(*) AS count FROM endpoints WHERE run_id = ?",
+            (record.run_id,),
+        )
+        surface_observation = store.fetch_one(
+            "SELECT type FROM observations WHERE run_id = ? AND source_tool = ?",
+            (record.run_id, "attack_surface"),
+        )
+        assert endpoint_count["count"] >= 4
+        assert surface_observation == {"type": "attack_surface"}
     finally:
         server.shutdown()

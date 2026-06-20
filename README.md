@@ -2,7 +2,7 @@
 
 `vuln-agent` is a Python command-line agent for authorized vulnerability discovery.
 
-The current implementation covers stages 0, 1, 2, 3, and 4 of the development plan:
+The current implementation covers stages 0, 1, 2, 3, 4, and 5 of the development plan:
 
 - Project package skeleton.
 - Typer-based CLI.
@@ -14,6 +14,7 @@ The current implementation covers stages 0, 1, 2, 3, and 4 of the development pl
 - Stage 2 SQLite memory: per-run `run.db` with runs, targets, assets, endpoints, parameters, tool runs, observations, findings, and artifacts.
 - Stage 3 tool framework: registry, unified executor, safety preflight, structured errors, artifacts, and database-backed tool runs.
 - Stage 4 basic reconnaissance: HTTP probing, DNS resolution, robots.txt, sitemap.xml, TLS certificate metadata, and optional httpx/nmap adapters.
+- Stage 5 crawling and attack surface modeling: page link/form/script extraction, same-origin JavaScript API extraction, Swagger/OpenAPI probing, optional katana/Playwright crawling, parameter extraction, and high-value endpoint classification.
 
 ## Quick Start
 
@@ -23,6 +24,9 @@ python -m vuln_agent llm-test
 python -m vuln_agent resume <run_id>
 python -m vuln_agent recon <run_id>
 python -m vuln_agent recon <run_id> --external-tools
+python -m vuln_agent crawl <run_id>
+python -m vuln_agent crawl <run_id> --external-tools
+python -m vuln_agent surface <run_id>
 python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
 python -m vuln_agent tool-run <run_id> web_probe '{"url":"https://example.com"}'
 python -m vuln_agent report <run_id>
@@ -133,6 +137,10 @@ Stage 4 built-in reconnaissance tools:
 - `tls_probe`: collects HTTPS certificate subject, issuer, SAN, and validity metadata.
 - `pd_httpx`: calls ProjectDiscovery `httpx` when installed and parses JSON output.
 - `nmap`: calls `nmap` when installed and parses XML output for open ports and services.
+- `site_crawl`: fetches a page and extracts links, forms, scripts, API-looking paths, and parameters.
+- `swagger_probe`: probes common Swagger/OpenAPI paths such as `/openapi.json`, `/swagger.json`, and `/v3/api-docs`.
+- `playwright_crawl`: optionally renders a page with Playwright and extracts dynamic links, forms, scripts, API paths, and parameters.
+- `katana`: calls ProjectDiscovery `katana` when installed and parses JSONL crawl output.
 
 You can run the stage 4 tool bundle for a run:
 
@@ -145,9 +153,29 @@ Or call a single tool:
 
 ```bash
 python -m vuln_agent tool-run <run_id> web_probe '{"url":"https://example.com"}'
+python -m vuln_agent tool-run <run_id> site_crawl '{"url":"https://example.com"}'
+python -m vuln_agent tool-run <run_id> swagger_probe '{"url":"https://example.com"}'
+python -m vuln_agent tool-run <run_id> playwright_crawl '{"url":"https://example.com"}'
+python -m vuln_agent tool-run <run_id> katana '{"url":"https://example.com","depth":2}'
 python -m vuln_agent tool-run <run_id> pd_httpx '{"url":"https://example.com"}'
 python -m vuln_agent tool-run <run_id> nmap '{"target":"example.com","ports":"80,443"}'
 ```
+
+Stage 5 attack surface commands:
+
+```bash
+python -m vuln_agent crawl <run_id>
+python -m vuln_agent crawl <run_id> --external-tools
+python -m vuln_agent surface <run_id>
+```
+
+`crawl` stores newly discovered endpoints and parameters in `endpoints` and `parameters`.
+With `--external-tools`, it also runs katana, Swagger/OpenAPI probing, and the optional Playwright
+crawler. If Playwright is not installed, `playwright_crawl` records a structured `tool_missing`
+error and the rest of the crawl continues.
+`surface` reads those tables and writes an `attack_surface` observation that groups high-value
+entries such as auth, admin, API, upload, redirect, file, object id, debug, config, and JavaScript
+surfaces.
 
 Stage scaffolding tools are still available for framework tests:
 

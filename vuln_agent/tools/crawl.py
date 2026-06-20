@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import importlib.util
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urljoin, urlparse
+
+from vuln_agent.safety import RiskLevel
+from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolErrorType, ToolResult, ToolSpec
+from vuln_agent.tools.external import find_executable, run_command
+from vuln_agent.tools.recon import decode_body, fetch_url, normalize_url
+
+
+MAX_CRAWL_ITEMS = 300
+API_PATH_PATTERN = re.compile(
+    r"""["'](?P<path>/(?:api|v\d+|graphql|admin|upload|auth|login|swagger|openapi)[^"' <>()\\]*)["']""",
+    re.IGNORECASE,
+)
+SWAGGER_PATHS = (
+    "/swagger-ui/",
+    "/swagger-ui.html",
+    "/swagger/index.html",
+    "/api-docs",
+    "/v2/api-docs",
+    "/v3/api-docs",
+    "/openapi.json",
+    "/swagger.json",
+)
+
+
+class SiteCrawlTool(BaseTool):
+    spec = ToolSpec(
+        name="site_crawl",
+        description="Fetch one page and extract links, forms, scripts, API paths, and parameters.",
+        risk_level=RiskLevel.PASSIVE,
+        timeout_seconds=15,
+        target_scope_required=True,
+    )
+
+    def validate_input(self, raw_input: dict[str, Any]) -> dict[str, Any]:
+        url = normalize_url(raw_input)
+        return {"url": url}
+
+    def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
+        url = tool_input["url"]
+        response = fetch_url(url, self.spec.timeout_seconds)
+        body_text = decode_body(response.body, response.headers)
+        parsed = ParsedPage.from_html(body_text, url)
+        parsed.api_paths.extend(fetch_script_api_paths(parsed.scripts, url, self.spec.timeout_seconds))
+        output = build_crawl_output(url, response.status_code, parsed)
+        return ToolResult.ok(output=output, stdout="\n".join(item["url"] for item in output["endpoints"]))
+
+
+class KatanaTool(BaseTool):
+    spec = ToolSpec(
+        name="katana",
+        description="Run ProjectDiscovery katana crawler and parse JSONL output.",
+        risk_level=RiskLevel.PASSIVE,
+        timeout_seconds=120,
+        target_scope_required=True,
+    )
+
+    def validate_input(self, raw_input: dict[str, Any]) -> dict[str, Any]:
+        url = normalize_url(raw_input)
+        depth = int(raw_input.get("depth", 2))
+        return {"url": url, "depth": max(1, min(depth, 5))}
+
+    def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
+        executable = find_katana()
+        if not executable:
+            return ToolResult.error(ToolErrorType.TOOL_MISSING, "ProjectDiscovery katana not found.")
+
+        command = [
+            executable,
+            "-u",
+            tool_input["url"],
+            "-jsonl",
+            "-d",
+            str(tool_input["depth"]),
+            "-silent",
+        ]
+        completed = run_command(command, self.spec.timeout_seconds)
+        if completed.returncode != 0:
+            return ToolResult.error(
+                ToolErrorType.UNKNOWN,
+                f"katana exited with code {completed.returncode}",
+                stdout=completed.stdout,
+                stderr=completed.stderr,
+            )
+        try:
+            parsed = parse_katana_jsonl(completed.stdout)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            return ToolResult.error(
+                ToolErrorType.PARSER_ERROR,
+                str(exc),
+                stdout=completed.stdout,
+                stderr=completed.stderr,
+            )
+        return ToolResult.ok(output=parsed, stdout=completed.stdout, stderr=completed.stderr)
+
+
+class SwaggerProbeTool(BaseTool):
+    spec = ToolSpec(
+        name="swagger_probe",
+        description="Probe common Swagger/OpenAPI documentation paths and record reachable endpoints.",
+        risk_level=RiskLevel.PASSIVE,
+        timeout_seconds=15,
+        target_scope_required=True,
+    )
+
+    def validate_input(self, raw_input: dict[str, Any]) -> dict[str, Any]:
+        return {"url": normalize_url(raw_input)}
+
+    def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
+        base_url = tool_input["url"]
+        endpoints = []
+        observations = []
+        for path in SWAGGER_PATHS:
+            probe_url = urljoin(base_url, path)
+            try:
+                response = fetch_url(probe_url, self.spec.timeout_seconds)
+            except (ConnectionError, TimeoutError):
+                continue
+            body_text = decode_body(response.body[:4096], response.headers)
+            if response.status_code in {200, 401, 403} or looks_like_openapi(body_text):
+                endpoints.append(
+                    {
+                        "method": "GET",
+                        "url": probe_url,
+                        "status_code": response.status_code,
+                    }
+                )
+                observations.append(
+                    {
+                        "type": "swagger_openapi",
+                        "value": {
+                            "url": probe_url,
+                            "status_code": response.status_code,
+                            "matched": looks_like_openapi(body_text),
+                        },
+                        "confidence": 0.8 if looks_like_openapi(body_text) else 0.5,
+                    }
+                )
+        return ToolResult.ok(
+            output={"endpoints": endpoints, "observations": observations},
+            stdout="\n".join(endpoint["url"] for endpoint in endpoints),
+        )
+
+
+class PlaywrightCrawlerTool(BaseTool):
+    spec = ToolSpec(
+        name="playwright_crawl",
+        description="Render a page with Playwright and extract dynamic links, forms, scripts, and API paths.",
+        risk_level=RiskLevel.PASSIVE,
+        timeout_seconds=30,
+        target_scope_required=True,
+    )
+
+    def validate_input(self, raw_input: dict[str, Any]) -> dict[str, Any]:
+        return {"url": normalize_url(raw_input)}
+
+    def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
+        if importlib.util.find_spec("playwright") is None:
+            return ToolResult.error(
+                ToolErrorType.TOOL_MISSING,
+                "Python package playwright is not installed.",
+            )
+        try:
+            html = render_with_playwright(tool_input["url"], self.spec.timeout_seconds)
+        except Exception as exc:
+            return ToolResult.error(ToolErrorType.UNKNOWN, str(exc))
+        parsed = ParsedPage.from_html(html, tool_input["url"])
+        output = build_crawl_output(tool_input["url"], 200, parsed)
+        return ToolResult.ok(output=output, stdout="\n".join(item["url"] for item in output["endpoints"]))
+
+
+class ParsedPage(HTMLParser):
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.links: list[str] = []
+        self.scripts: list[str] = []
+        self.forms: list[dict[str, Any]] = []
+        self._current_form: dict[str, Any] | None = None
+
+    @classmethod
+    def from_html(cls, html: str, base_url: str) -> "ParsedPage":
+        parser = cls(base_url)
+        parser.feed(html)
+        parser.close()
+        parser.api_paths = extract_api_paths(html, base_url)
+        return parser
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = {key.lower(): value for key, value in attrs}
+        if tag == "a" and attributes.get("href"):
+            self.links.append(urljoin(self.base_url, str(attributes["href"])))
+        elif tag == "script" and attributes.get("src"):
+            self.scripts.append(urljoin(self.base_url, str(attributes["src"])))
+        elif tag == "form":
+            method = str(attributes.get("method") or "GET").upper()
+            action = urljoin(self.base_url, str(attributes.get("action") or self.base_url))
+            self._current_form = {"method": method, "url": action, "parameters": []}
+        elif tag in {"input", "textarea", "select", "button"} and self._current_form is not None:
+            name = attributes.get("name")
+            if name:
+                self._current_form["parameters"].append(
+                    {
+                        "name": str(name),
+                        "location": "query" if self._current_form["method"] == "GET" else "body",
+                        "sample_value": attributes.get("value"),
+                        "inferred_type": infer_parameter_type(str(name), attributes.get("type")),
+                    }
+                )
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form" and self._current_form is not None:
+            self.forms.append(self._current_form)
+            self._current_form = None
+
+
+def build_crawl_output(url: str, status_code: int, parsed: ParsedPage) -> dict[str, Any]:
+    endpoints: list[dict[str, Any]] = [{"method": "GET", "url": url, "status_code": status_code}]
+    parameters: list[dict[str, Any]] = []
+
+    for link in unique_items(parsed.links + parsed.scripts + parsed.api_paths)[:MAX_CRAWL_ITEMS]:
+        endpoints.append({"method": "GET", "url": link, "status_code": None})
+        parameters.extend(extract_query_parameters(link))
+
+    for form in parsed.forms[:MAX_CRAWL_ITEMS]:
+        form_url = str(form["url"])
+        method = str(form["method"])
+        endpoints.append({"method": method, "url": form_url, "status_code": None})
+        parameters.extend(
+            {
+                "url": form_url,
+                "method": method,
+                **parameter,
+            }
+            for parameter in form["parameters"]
+        )
+
+    return {
+        "endpoints": endpoints,
+        "parameters": parameters,
+        "observations": [
+            {
+                "type": "crawl_summary",
+                "value": {
+                    "url": url,
+                    "links": parsed.links[:MAX_CRAWL_ITEMS],
+                    "scripts": parsed.scripts[:MAX_CRAWL_ITEMS],
+                    "forms": parsed.forms[:MAX_CRAWL_ITEMS],
+                    "api_paths": parsed.api_paths[:MAX_CRAWL_ITEMS],
+                },
+                "confidence": 0.9,
+            }
+        ],
+    }
+
+
+def parse_katana_jsonl(output: str) -> dict[str, Any]:
+    endpoints: list[dict[str, Any]] = []
+    parameters: list[dict[str, Any]] = []
+    observations: list[dict[str, Any]] = []
+    skipped_lines = 0
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            skipped_lines += 1
+            continue
+        url = str(item.get("request", {}).get("endpoint") or item.get("url") or "").strip()
+        if not url:
+            continue
+        method = str(item.get("request", {}).get("method") or item.get("method") or "GET").upper()
+        status_code = item.get("response", {}).get("status_code") or item.get("status_code")
+        endpoints.append({"method": method, "url": url, "status_code": status_code})
+        parameters.extend(extract_query_parameters(url, method=method))
+        observations.append({"type": "katana_endpoint", "value": item, "confidence": 0.85})
+    if skipped_lines:
+        observations.append(
+            {
+                "type": "katana_parse_warning",
+                "value": {"skipped_lines": skipped_lines},
+                "confidence": 1.0,
+            }
+        )
+    return {"endpoints": endpoints, "parameters": parameters, "observations": observations}
+
+
+def extract_query_parameters(url: str, method: str = "GET") -> list[dict[str, Any]]:
+    parsed = urlparse(url)
+    return [
+        {
+            "url": url,
+            "method": method,
+            "name": name,
+            "location": "query",
+            "sample_value": value,
+            "inferred_type": infer_parameter_type(name),
+        }
+        for name, value in parse_qsl(parsed.query, keep_blank_values=True)
+    ]
+
+
+def extract_api_paths(html: str, base_url: str) -> list[str]:
+    paths = []
+    for match in API_PATH_PATTERN.finditer(html):
+        paths.append(urljoin(base_url, match.group("path")))
+    return unique_items(paths)
+
+
+def fetch_script_api_paths(script_urls: list[str], base_url: str, timeout_seconds: int) -> list[str]:
+    parsed_base = urlparse(base_url)
+    paths: list[str] = []
+    for script_url in unique_items(script_urls)[:20]:
+        parsed_script = urlparse(script_url)
+        if parsed_script.hostname != parsed_base.hostname:
+            continue
+        try:
+            response = fetch_url(script_url, timeout_seconds)
+        except (ConnectionError, TimeoutError):
+            continue
+        body_text = decode_body(response.body, response.headers)
+        paths.extend(extract_api_paths(body_text, script_url))
+    return unique_items(paths)
+
+
+def looks_like_openapi(body_text: str) -> bool:
+    lowered = body_text[:4096].lower()
+    return any(token in lowered for token in ("openapi", "swagger", "\"paths\"", "swagger-ui"))
+
+
+def render_with_playwright(url: str, timeout_seconds: int) -> str:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.goto(url, wait_until="networkidle", timeout=timeout_seconds * 1000)
+            return page.content()
+        finally:
+            browser.close()
+
+
+def infer_parameter_type(name: str, html_type: str | None = None) -> str:
+    lowered = name.lower()
+    if html_type in {"file"} or any(token in lowered for token in ("file", "upload", "avatar")):
+        return "file"
+    if any(token in lowered for token in ("id", "uid", "user", "order", "account")):
+        return "id_object"
+    if any(token in lowered for token in ("url", "redirect", "next", "return", "callback")):
+        return "url"
+    if any(token in lowered for token in ("q", "query", "search", "keyword")):
+        return "search"
+    if any(token in lowered for token in ("token", "key", "secret")):
+        return "secret"
+    return html_type or "string"
+
+
+def unique_items(values: list[str]) -> list[str]:
+    seen = set()
+    unique = []
+    for value in values:
+        cleaned = value.strip()
+        if not cleaned or cleaned.startswith(("mailto:", "tel:", "javascript:")):
+            continue
+        if cleaned in seen:
+            continue
+        seen.add(cleaned)
+        unique.append(cleaned)
+    return unique
+
+
+def find_katana() -> str | None:
+    configured = os.getenv("KATANA_PATH")
+    if configured and Path(configured).is_file():
+        return configured
+    bundled = Path("D:/ctf/tools/web/projectdiscovery/katana/katana.exe")
+    if bundled.is_file():
+        return str(bundled)
+    return find_executable("katana")
