@@ -1,0 +1,11 @@
+id: exposed-backup-file
+name: Exposed backup file
+severity: medium
+confidence: probable
+method: GET
+path: /index.php.bak
+match:
+  status: 200
+  body_regex:
+    - "(<\\?php|DB_PASSWORD|password\\s*=)"
+evidence_hint: Backup files can expose source code or credentials.

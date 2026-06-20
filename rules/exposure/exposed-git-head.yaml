@@ -1,0 +1,11 @@
+id: exposed-git-head
+name: Exposed Git metadata
+severity: high
+confidence: confirmed
+method: GET
+path: /%2e%67it/HEAD
+match:
+  status: 200
+  body_contains:
+    - "ref: refs/heads/"
+evidence_hint: Public .git metadata can expose source code history.

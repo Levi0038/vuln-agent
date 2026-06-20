@@ -492,6 +492,81 @@ def surface(
     console.print(table)
 
 
+@app.command("safe-scan")
+def safe_scan(
+    run_id: Annotated[str, typer.Argument(help="Run id to scan with low-risk checks.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve low-risk active checks for in-scope targets."),
+    ] = False,
+) -> None:
+    """Run stage 6 low-risk exposure and misconfiguration checks."""
+
+    if not approved:
+        console.print("[red]safe-scan requires --approved for low-risk active checks.[/red]")
+        raise typer.Exit(code=2)
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    db_path = Path(str(metadata["db_path"]))
+    store = MemoryStore(db_path)
+    store.initialize()
+    endpoint_urls = fetch_endpoint_urls(store, run_id)
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope_from_metadata(metadata),
+        approved=True,
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=store,
+        risk_policy=RiskPolicy(
+            allow_passive=True,
+            allow_active=True,
+            allow_intrusive=False,
+        ),
+    )
+    execution = executor.execute(
+        "safe_scan",
+        {"url": str(metadata["target"]), "endpoint_urls": endpoint_urls},
+        context,
+    )
+
+    table = Table(title="Safe Scan Results")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("tool_run_id", str(execution.tool_run_id))
+    table.add_row("status", execution.result.status.value)
+    table.add_row("error", execution.result.error_type.value if execution.result.error_type else "-")
+    table.add_row("findings", str(len(execution.result.output.get("findings", []))))
+    console.print(table)
+
+
+def fetch_endpoint_urls(store: MemoryStore, run_id: str) -> list[str]:
+    with store.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT DISTINCT url
+            FROM endpoints
+            WHERE run_id = ?
+            ORDER BY id
+            LIMIT 500
+            """,
+            (run_id,),
+        ).fetchall()
+    return [str(row["url"]) for row in rows]
+
+
 def scope_from_metadata(metadata: dict[str, object]) -> Scope:
     raw_scope = metadata.get("scope")
     if not isinstance(raw_scope, dict):

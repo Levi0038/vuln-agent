@@ -1,0 +1,11 @@
+id: exposed-debug-page
+name: Exposed debug page
+severity: medium
+confidence: probable
+method: GET
+path: /debug
+match:
+  status: 200
+  body_regex:
+    - "(debug|traceback|stack trace|exception)"
+evidence_hint: Debug pages may disclose internal implementation details.

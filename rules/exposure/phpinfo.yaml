@@ -1,0 +1,11 @@
+id: exposed-phpinfo
+name: Exposed phpinfo page
+severity: medium
+confidence: confirmed
+method: GET
+path: /phpinfo.php
+match:
+  status: 200
+  body_contains:
+    - phpinfo()
+evidence_hint: phpinfo exposes runtime configuration and environment details.

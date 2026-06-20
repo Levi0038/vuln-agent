@@ -1,0 +1,12 @@
+id: exposed-swagger-json
+name: Exposed Swagger/OpenAPI document
+severity: medium
+confidence: confirmed
+method: GET
+path: /openapi.json
+match:
+  status: 200
+  body_contains:
+    - openapi
+    - paths
+evidence_hint: Public API documentation expands the attack surface.

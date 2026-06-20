@@ -2,7 +2,7 @@
 
 `vuln-agent` is a Python command-line agent for authorized vulnerability discovery.
 
-The current implementation covers stages 0, 1, 2, 3, 4, and 5 of the development plan:
+The current implementation covers stages 0, 1, 2, 3, 4, 5, and 6 of the development plan:
 
 - Project package skeleton.
 - Typer-based CLI.
@@ -15,6 +15,7 @@ The current implementation covers stages 0, 1, 2, 3, 4, and 5 of the development
 - Stage 3 tool framework: registry, unified executor, safety preflight, structured errors, artifacts, and database-backed tool runs.
 - Stage 4 basic reconnaissance: HTTP probing, DNS resolution, robots.txt, sitemap.xml, TLS certificate metadata, and optional httpx/nmap adapters.
 - Stage 5 crawling and attack surface modeling: page link/form/script extraction, same-origin JavaScript API extraction, Swagger/OpenAPI probing, optional katana/Playwright crawling, parameter extraction, and high-value endpoint classification.
+- Stage 6 low-risk vulnerability checks: YAML exposure rules, safe active scanning, evidence-backed findings, missing header checks, CORS checks, open redirect screening, and JavaScript secret screening.
 
 ## Quick Start
 
@@ -27,6 +28,7 @@ python -m vuln_agent recon <run_id> --external-tools
 python -m vuln_agent crawl <run_id>
 python -m vuln_agent crawl <run_id> --external-tools
 python -m vuln_agent surface <run_id>
+python -m vuln_agent safe-scan <run_id> --approved
 python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
 python -m vuln_agent tool-run <run_id> web_probe '{"url":"https://example.com"}'
 python -m vuln_agent report <run_id>
@@ -141,6 +143,7 @@ Stage 4 built-in reconnaissance tools:
 - `swagger_probe`: probes common Swagger/OpenAPI paths such as `/openapi.json`, `/swagger.json`, and `/v3/api-docs`.
 - `playwright_crawl`: optionally renders a page with Playwright and extracts dynamic links, forms, scripts, API paths, and parameters.
 - `katana`: calls ProjectDiscovery `katana` when installed and parses JSONL crawl output.
+- `safe_scan`: runs low-risk exposure and misconfiguration checks and stores findings with evidence.
 
 You can run the stage 4 tool bundle for a run:
 
@@ -157,6 +160,7 @@ python -m vuln_agent tool-run <run_id> site_crawl '{"url":"https://example.com"}
 python -m vuln_agent tool-run <run_id> swagger_probe '{"url":"https://example.com"}'
 python -m vuln_agent tool-run <run_id> playwright_crawl '{"url":"https://example.com"}'
 python -m vuln_agent tool-run <run_id> katana '{"url":"https://example.com","depth":2}'
+python -m vuln_agent tool-run <run_id> safe_scan '{"url":"https://example.com"}' --approved
 python -m vuln_agent tool-run <run_id> pd_httpx '{"url":"https://example.com"}'
 python -m vuln_agent tool-run <run_id> nmap '{"target":"example.com","ports":"80,443"}'
 ```
@@ -176,6 +180,31 @@ error and the rest of the crawl continues.
 `surface` reads those tables and writes an `attack_surface` observation that groups high-value
 entries such as auth, admin, API, upload, redirect, file, object id, debug, config, and JavaScript
 surfaces.
+
+## Low-Risk Safe Scan
+
+Stage 6 adds a small YAML rule engine under `rules/` plus built-in low-risk checks. It can detect
+common exposure and misconfiguration issues such as:
+
+- exposed `.env`
+- exposed `.git/HEAD`
+- backup files
+- directory listing
+- Swagger/OpenAPI exposure
+- Spring Actuator env exposure
+- phpinfo/debug pages
+- missing common security headers
+- obvious CORS mistakes
+- open redirect candidates
+- sensitive-looking JavaScript tokens
+
+Because these checks actively request target paths, the CLI requires explicit approval:
+
+```bash
+python -m vuln_agent safe-scan <run_id> --approved
+```
+
+Findings are stored in `findings` with severity, confidence, status, URL, and evidence JSON.
 
 Stage scaffolding tools are still available for framework tests:
 

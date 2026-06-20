@@ -25,13 +25,65 @@ class ReconHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
             self.end_headers()
-            self.wfile.write(b"fetch('/api/admin/debug?token=test')")
+            self.wfile.write(
+                b"fetch('/api/admin/debug?token=test');"
+                b"const api_key='test-secret-value-12345';"
+            )
+            return
+        if self.path == "/.env":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"APP_KEY=base64:test\nDB_PASSWORD=secret\n")
+            return
+        if self.path.lower() in {"/.git/head", "/%2egit/head", "/%2e%67it/head", "/.git%2fhead"}:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ref: refs/heads/main\n")
+            return
+        if self.path == "/uploads/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><title>Index of /uploads/</title>Index of /uploads/</html>")
+            return
+        if self.path == "/phpinfo.php":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html>phpinfo()</html>")
+            return
+        if self.path == "/debug":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"debug stack trace exception")
+            return
+        if self.path == "/actuator/env":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"propertySources":[]}')
+            return
+        if self.path.startswith("/redirect"):
+            self.send_response(302)
+            self.send_header("Location", self.path.split("url=", 1)[-1])
+            self.end_headers()
             return
         if self.path == "/openapi.json":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"openapi":"3.0.0","paths":{"/api/users":{}}}')
+            return
+        if self.path == "/cors":
+            self.send_response(200)
+            origin = self.headers.get("Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.end_headers()
+            self.wfile.write(b"cors")
             return
         if self.path == "/robots.txt":
             self.send_response(200)

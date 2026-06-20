@@ -1,0 +1,11 @@
+id: directory-listing
+name: Directory listing enabled
+severity: medium
+confidence: confirmed
+method: GET
+path: /uploads/
+match:
+  status: 200
+  body_regex:
+    - "(Index of /|Directory listing for)"
+evidence_hint: Directory listing can expose sensitive uploaded files.

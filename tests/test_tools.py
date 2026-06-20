@@ -39,6 +39,7 @@ def test_default_registry_lists_stage3_tools() -> None:
         "pd_httpx",
         "playwright_crawl",
         "robots_probe",
+        "safe_scan",
         "site_crawl",
         "sitemap_probe",
         "swagger_probe",

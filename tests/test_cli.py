@@ -59,6 +59,7 @@ def test_tools_command_lists_registered_tools() -> None:
     assert "katana" in result.output
     assert "swagger_probe" in result.output
     assert "playwright_crawl" in result.output
+    assert "safe_scan" in result.output
 
 
 def test_tool_run_command_executes_and_records_result(tmp_path: Path) -> None:

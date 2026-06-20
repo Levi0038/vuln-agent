@@ -1,0 +1,12 @@
+id: exposed-env
+name: Exposed .env file
+severity: high
+confidence: confirmed
+method: GET
+path: /.env
+match:
+  status: 200
+  body_contains:
+    - DB_PASSWORD
+    - APP_KEY
+evidence_hint: Environment variables should never be exposed by the web server.

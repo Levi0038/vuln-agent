@@ -1,0 +1,11 @@
+id: exposed-actuator-env
+name: Exposed Spring Actuator environment
+severity: high
+confidence: confirmed
+method: GET
+path: /actuator/env
+match:
+  status: 200
+  body_contains:
+    - propertySources
+evidence_hint: Actuator env can leak secrets and internal configuration.
