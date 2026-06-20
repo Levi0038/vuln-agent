@@ -32,6 +32,7 @@ class ToolSpec:
     timeout_seconds: int
     requires_approval: bool = False
     active_target_required: bool = False
+    target_scope_required: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +42,7 @@ class ToolSpec:
             "timeout_seconds": self.timeout_seconds,
             "requires_approval": self.requires_approval,
             "active_target_required": self.active_target_required,
+            "target_scope_required": self.target_scope_required,
         }
 
 

@@ -4,7 +4,15 @@ from typing import Any
 
 from vuln_agent.safety import RiskLevel
 from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolResult, ToolSpec
+from vuln_agent.tools.external import NmapTool, ProjectDiscoveryHttpxTool
 from vuln_agent.tools.registry import ToolRegistry
+from vuln_agent.tools.recon import (
+    DnsProbeTool,
+    RobotsProbeTool,
+    SitemapProbeTool,
+    TlsProbeTool,
+    WebProbeTool,
+)
 
 
 class EchoDiscoveryTool(BaseTool):
@@ -103,4 +111,11 @@ def default_registry() -> ToolRegistry:
     registry.register(EchoDiscoveryTool())
     registry.register(ActiveScopeCheckTool())
     registry.register(FailingTool())
+    registry.register(WebProbeTool())
+    registry.register(DnsProbeTool())
+    registry.register(RobotsProbeTool())
+    registry.register(SitemapProbeTool())
+    registry.register(TlsProbeTool())
+    registry.register(ProjectDiscoveryHttpxTool())
+    registry.register(NmapTool())
     return registry

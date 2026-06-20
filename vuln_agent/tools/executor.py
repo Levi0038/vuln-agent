@@ -105,17 +105,23 @@ class ToolExecutor:
                 ToolErrorType.PERMISSION_DENIED,
                 f"Tool requires approval: {spec.name}",
             )
-        if spec.active_target_required:
+        if spec.active_target_required or spec.target_scope_required:
             target_url = str(tool_input.get("url") or tool_input.get("target") or "")
             if not target_url:
                 return ToolResult.error(
                     ToolErrorType.PARSER_ERROR,
-                    "Active tool input must include url or target.",
+                    "Tool input must include url or target for scope checking.",
                 )
-            if classify_discovered_url(target_url, context.scope) != AssetScopeStatus.IN_SCOPE:
+            target_scope = classify_discovered_url(target_url, context.scope)
+            if target_scope == AssetScopeStatus.OUT_OF_SCOPE:
                 return ToolResult.skipped(
                     ToolErrorType.OUT_OF_SCOPE,
-                    f"Target is not in active scope: {target_url}",
+                    f"Target is out of scope: {target_url}",
+                )
+            if spec.active_target_required and target_scope != AssetScopeStatus.IN_SCOPE:
+                return ToolResult.skipped(
+                    ToolErrorType.OUT_OF_SCOPE,
+                    f"Active target is not in scope: {target_url}",
                 )
         return None
 

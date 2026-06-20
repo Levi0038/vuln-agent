@@ -29,7 +29,18 @@ def make_tool_context(tmp_path: Path):
 def test_default_registry_lists_stage3_tools() -> None:
     registry = default_registry()
 
-    assert registry.names() == ["active_scope_check", "echo_discovery", "failing_tool"]
+    assert registry.names() == [
+        "active_scope_check",
+        "dns_probe",
+        "echo_discovery",
+        "failing_tool",
+        "nmap",
+        "pd_httpx",
+        "robots_probe",
+        "sitemap_probe",
+        "tls_probe",
+        "web_probe",
+    ]
 
 
 def test_executor_runs_tool_and_persists_result_entities(tmp_path: Path) -> None:

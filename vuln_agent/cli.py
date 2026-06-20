@@ -257,7 +257,7 @@ def tools() -> None:
     table.add_column("Tool")
     table.add_column("Risk")
     table.add_column("Approval")
-    table.add_column("Active Scope")
+    table.add_column("Scope Check")
     table.add_column("Description")
     for tool in registry.list():
         spec = tool.spec
@@ -265,7 +265,7 @@ def tools() -> None:
             spec.name,
             spec.risk_level.value,
             "yes" if spec.requires_approval else "no",
-            "yes" if spec.active_target_required else "no",
+            "active" if spec.active_target_required else ("target" if spec.target_scope_required else "no"),
             spec.description,
         )
     console.print(table)
@@ -329,6 +329,72 @@ def tool_run(
     table.add_row("message", execution.result.message or "-")
     table.add_row("stdout_path", execution.stdout_path or "-")
     table.add_row("stderr_path", execution.stderr_path or "-")
+    console.print(table)
+
+
+@app.command()
+def recon(
+    run_id: Annotated[str, typer.Argument(help="Run id to run basic reconnaissance for.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    external_tools: Annotated[
+        bool,
+        typer.Option("--external-tools", help="Also run optional external tools such as httpx/nmap."),
+    ] = False,
+) -> None:
+    """Run stage 4 low-risk reconnaissance tools for a scan run."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    target_url = str(metadata["target"])
+    db_path = Path(str(metadata["db_path"]))
+    store = MemoryStore(db_path)
+    store.initialize()
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope_from_metadata(metadata),
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=store,
+        risk_policy=RiskPolicy.from_config(app_config.safety),
+    )
+
+    tool_inputs = [
+        ("web_probe", {"url": target_url}),
+        ("dns_probe", {"url": target_url}),
+        ("robots_probe", {"url": target_url}),
+        ("sitemap_probe", {"url": target_url}),
+    ]
+    if target_url.startswith("https://"):
+        tool_inputs.append(("tls_probe", {"url": target_url}))
+    if external_tools:
+        tool_inputs.append(("pd_httpx", {"url": target_url}))
+        tool_inputs.append(("nmap", {"url": target_url}))
+
+    table = Table(title="Recon Results")
+    table.add_column("Tool")
+    table.add_column("Status")
+    table.add_column("Error")
+    table.add_column("Message")
+    table.add_column("Tool Run")
+    for tool_name, tool_input in tool_inputs:
+        execution = executor.execute(tool_name, tool_input, context)
+        table.add_row(
+            tool_name,
+            execution.result.status.value,
+            execution.result.error_type.value if execution.result.error_type else "-",
+            execution.result.message or "-",
+            str(execution.tool_run_id),
+        )
     console.print(table)
 
 

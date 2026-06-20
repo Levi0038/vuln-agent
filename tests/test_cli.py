@@ -7,6 +7,7 @@ from vuln_agent.config import load_config
 from vuln_agent.memory import MemoryStore
 from vuln_agent.runs import create_run
 from vuln_agent.safety import build_scope
+from helpers import start_server
 
 
 def test_asset_scope_command_updates_candidate_asset(tmp_path: Path) -> None:
@@ -52,6 +53,8 @@ def test_tools_command_lists_registered_tools() -> None:
     assert result.exit_code == 0
     assert "echo_discovery" in result.output
     assert "active_scope_check" in result.output
+    assert "web_probe" in result.output
+    assert "robots_probe" in result.output
 
 
 def test_tool_run_command_executes_and_records_result(tmp_path: Path) -> None:
@@ -89,3 +92,38 @@ def test_tool_run_command_executes_and_records_result(tmp_path: Path) -> None:
     )
     assert tool_run == {"tool_name": "echo_discovery", "status": "ok"}
     assert asset == {"host": "api.example.com", "scope_status": "in_scope"}
+
+
+def test_recon_command_runs_basic_tools_for_run(tmp_path: Path) -> None:
+    server, target_url = start_server()
+    try:
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+            encoding="utf-8",
+        )
+        config = load_config(config_path, project_root=tmp_path)
+        scope = build_scope(target_url, config.safety)
+        record = create_run(target_url, config, scope=scope.to_dict())
+        store = MemoryStore(record.db_path)
+
+        runner = CliRunner()
+        result = runner.invoke(
+            app,
+            [
+                "recon",
+                record.run_id,
+                "--config",
+                str(config_path),
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert "web_probe" in result.output
+        tool_run_count = store.fetch_one(
+            "SELECT COUNT(*) AS count FROM tool_runs WHERE run_id = ?",
+            (record.run_id,),
+        )
+        assert tool_run_count["count"] == 4
+    finally:
+        server.shutdown()

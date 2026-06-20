@@ -2,7 +2,7 @@
 
 `vuln-agent` is a Python command-line agent for authorized vulnerability discovery.
 
-The current implementation covers stages 0, 1, 2, and 3 of the development plan:
+The current implementation covers stages 0, 1, 2, 3, and 4 of the development plan:
 
 - Project package skeleton.
 - Typer-based CLI.
@@ -13,6 +13,7 @@ The current implementation covers stages 0, 1, 2, and 3 of the development plan:
 - Stage 1 safety boundaries: target normalization, scope generation, risk policy, and request rate limit metadata.
 - Stage 2 SQLite memory: per-run `run.db` with runs, targets, assets, endpoints, parameters, tool runs, observations, findings, and artifacts.
 - Stage 3 tool framework: registry, unified executor, safety preflight, structured errors, artifacts, and database-backed tool runs.
+- Stage 4 basic reconnaissance: HTTP probing, DNS resolution, robots.txt, sitemap.xml, TLS certificate metadata, and optional httpx/nmap adapters.
 
 ## Quick Start
 
@@ -20,8 +21,10 @@ The current implementation covers stages 0, 1, 2, and 3 of the development plan:
 python -m vuln_agent scan https://example.com --authorized
 python -m vuln_agent llm-test
 python -m vuln_agent resume <run_id>
+python -m vuln_agent recon <run_id>
+python -m vuln_agent recon <run_id> --external-tools
 python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
-python -m vuln_agent tool-run <run_id> echo_discovery '{"host":"api.example.com"}'
+python -m vuln_agent tool-run <run_id> web_probe '{"url":"https://example.com"}'
 python -m vuln_agent report <run_id>
 python -m vuln_agent tools
 ```
@@ -121,8 +124,33 @@ assets, endpoints, observations, and findings.
 python -m vuln_agent tool-run <run_id> echo_discovery '{"host":"api.example.com","scheme":"https"}'
 ```
 
-The current built-in tools are stage scaffolding:
+Stage 4 built-in reconnaissance tools:
 
-- `echo_discovery`: passive discovery placeholder that emits an asset and observation.
-- `active_scope_check`: active placeholder that requires approval and an in-scope URL.
-- `failing_tool`: test adapter for standard error handling.
+- `web_probe`: fetches a URL and stores status code, title, server, content type, headers, asset, endpoint, and observation.
+- `dns_probe`: resolves host A/AAAA records, records CNAME when available, and queries MX records through `nslookup` when present.
+- `robots_probe`: fetches `robots.txt` and stores allow/disallow/sitemap directives.
+- `sitemap_probe`: fetches `sitemap.xml` and stores listed URLs as endpoints.
+- `tls_probe`: collects HTTPS certificate subject, issuer, SAN, and validity metadata.
+- `pd_httpx`: calls ProjectDiscovery `httpx` when installed and parses JSON output.
+- `nmap`: calls `nmap` when installed and parses XML output for open ports and services.
+
+You can run the stage 4 tool bundle for a run:
+
+```bash
+python -m vuln_agent recon <run_id>
+python -m vuln_agent recon <run_id> --external-tools
+```
+
+Or call a single tool:
+
+```bash
+python -m vuln_agent tool-run <run_id> web_probe '{"url":"https://example.com"}'
+python -m vuln_agent tool-run <run_id> pd_httpx '{"url":"https://example.com"}'
+python -m vuln_agent tool-run <run_id> nmap '{"target":"example.com","ports":"80,443"}'
+```
+
+Stage scaffolding tools are still available for framework tests:
+
+- `echo_discovery`
+- `active_scope_check`
+- `failing_tool`
