@@ -2,7 +2,7 @@
 
 `vuln-agent` is a Python command-line agent for authorized vulnerability discovery.
 
-The current implementation covers stages 0, 1, and 2 of the development plan:
+The current implementation covers stages 0, 1, 2, and 3 of the development plan:
 
 - Project package skeleton.
 - Typer-based CLI.
@@ -12,6 +12,7 @@ The current implementation covers stages 0, 1, and 2 of the development plan:
 - LLM client configuration and connectivity test command.
 - Stage 1 safety boundaries: target normalization, scope generation, risk policy, and request rate limit metadata.
 - Stage 2 SQLite memory: per-run `run.db` with runs, targets, assets, endpoints, parameters, tool runs, observations, findings, and artifacts.
+- Stage 3 tool framework: registry, unified executor, safety preflight, structured errors, artifacts, and database-backed tool runs.
 
 ## Quick Start
 
@@ -20,6 +21,7 @@ python -m vuln_agent scan https://example.com --authorized
 python -m vuln_agent llm-test
 python -m vuln_agent resume <run_id>
 python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
+python -m vuln_agent tool-run <run_id> echo_discovery '{"host":"api.example.com"}'
 python -m vuln_agent report <run_id>
 python -m vuln_agent tools
 ```
@@ -105,3 +107,22 @@ Discovered assets can be saved as `candidate` and later promoted or excluded:
 python -m vuln_agent asset-scope <run_id> <asset_id> in_scope
 python -m vuln_agent asset-scope <run_id> <asset_id> out_of_scope
 ```
+
+## Tool Framework
+
+Stage 3 adds a tool registry and executor. `python -m vuln_agent tools` lists registered tools with
+their risk level, approval requirement, and active-scope requirement.
+
+Tool calls use the executor so every result is written to `tool_runs`. Stdout/stderr artifacts are
+saved under `runs/<run_id>/artifacts/tool_runs/` when present, and structured outputs can populate
+assets, endpoints, observations, and findings.
+
+```bash
+python -m vuln_agent tool-run <run_id> echo_discovery '{"host":"api.example.com","scheme":"https"}'
+```
+
+The current built-in tools are stage scaffolding:
+
+- `echo_discovery`: passive discovery placeholder that emits an asset and observation.
+- `active_scope_check`: active placeholder that requires approval and an in-scope URL.
+- `failing_tool`: test adapter for standard error handling.

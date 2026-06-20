@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -14,6 +15,8 @@ from vuln_agent.llm.client import api_key_display_value
 from vuln_agent.memory import MemoryStore
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, ScopeError, build_scope
+from vuln_agent.safety.scope import Scope, Target
+from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
 
 
 app = typer.Typer(
@@ -249,12 +252,112 @@ def llm_test(
 def tools() -> None:
     """List tool registry status."""
 
+    registry = default_registry()
     table = Table(title="Registered Tools")
     table.add_column("Tool")
-    table.add_column("Status")
-    table.add_column("Notes")
-    table.add_row("tool-registry", "pending", "Implemented in stage 3.")
-    table.add_row("web_probe", "pending", "Implemented in stage 4.")
-    table.add_row("katana", "pending", "Implemented in stage 5.")
-    table.add_row("nuclei", "pending", "Implemented in stage 7.")
+    table.add_column("Risk")
+    table.add_column("Approval")
+    table.add_column("Active Scope")
+    table.add_column("Description")
+    for tool in registry.list():
+        spec = tool.spec
+        table.add_row(
+            spec.name,
+            spec.risk_level.value,
+            "yes" if spec.requires_approval else "no",
+            "yes" if spec.active_target_required else "no",
+            spec.description,
+        )
     console.print(table)
+
+
+@app.command("tool-run")
+def tool_run(
+    run_id: Annotated[str, typer.Argument(help="Run id that owns this tool call.")],
+    tool_name: Annotated[str, typer.Argument(help="Registered tool name.")],
+    input_json: Annotated[str, typer.Argument(help="Tool input as a JSON object.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve a tool that requires explicit approval."),
+    ] = False,
+) -> None:
+    """Run a registered tool through the stage 3 executor."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    try:
+        tool_input = json.loads(input_json)
+    except json.JSONDecodeError as exc:
+        console.print(f"[red]Tool input must be a JSON object: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+    if not isinstance(tool_input, dict):
+        console.print("[red]Tool input must be a JSON object.[/red]")
+        raise typer.Exit(code=2)
+
+    db_path = Path(str(metadata["db_path"]))
+    store = MemoryStore(db_path)
+    store.initialize()
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=store,
+        risk_policy=RiskPolicy.from_config(app_config.safety),
+    )
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope_from_metadata(metadata),
+        approved=approved,
+    )
+    execution = executor.execute(tool_name, tool_input, context)
+
+    table = Table(title="Tool Run Result")
+    table.add_column("Field", style="bold")
+    table.add_column("Value")
+    table.add_row("tool_run_id", str(execution.tool_run_id))
+    table.add_row("tool", tool_name)
+    table.add_row("status", execution.result.status.value)
+    table.add_row("error_type", execution.result.error_type.value if execution.result.error_type else "-")
+    table.add_row("message", execution.result.message or "-")
+    table.add_row("stdout_path", execution.stdout_path or "-")
+    table.add_row("stderr_path", execution.stderr_path or "-")
+    console.print(table)
+
+
+def scope_from_metadata(metadata: dict[str, object]) -> Scope:
+    raw_scope = metadata.get("scope")
+    if not isinstance(raw_scope, dict):
+        raise typer.BadParameter("Run metadata does not contain scope information.")
+    raw_target = raw_scope.get("target")
+    if not isinstance(raw_target, dict):
+        raise typer.BadParameter("Run metadata does not contain target scope information.")
+
+    target = Target(
+        raw=str(raw_target.get("raw", "")),
+        normalized=str(raw_target.get("normalized", "")),
+        kind=str(raw_target.get("kind", "")),
+        host=str(raw_target.get("host", "")),
+        scheme=raw_target.get("scheme") if isinstance(raw_target.get("scheme"), str) else None,
+        port=raw_target.get("port") if isinstance(raw_target.get("port"), int) else None,
+    )
+    return Scope(
+        target=target,
+        mode=str(raw_scope.get("mode", "broad")),
+        candidate_assets_enabled=bool(raw_scope.get("candidate_assets_enabled", True)),
+        active_testing_requires_in_scope=bool(
+            raw_scope.get("active_testing_requires_in_scope", True)
+        ),
+        allowed_domains=tuple(str(item) for item in raw_scope.get("allowed_domains", [])),
+        allowed_ips=tuple(str(item) for item in raw_scope.get("allowed_ips", [])),
+        allowed_schemes=tuple(str(item) for item in raw_scope.get("allowed_schemes", [])),
+        allowed_ports=tuple(int(item) for item in raw_scope.get("allowed_ports", [])),
+        max_depth=raw_scope.get("max_depth") if isinstance(raw_scope.get("max_depth"), int) else None,
+    )

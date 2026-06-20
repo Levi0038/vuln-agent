@@ -42,3 +42,50 @@ def test_asset_scope_command_updates_candidate_asset(tmp_path: Path) -> None:
     assert result.exit_code == 0
     row = store.fetch_one("SELECT scope_status FROM assets WHERE id = ?", (asset_id,))
     assert row == {"scope_status": "in_scope"}
+
+
+def test_tools_command_lists_registered_tools() -> None:
+    runner = CliRunner()
+
+    result = runner.invoke(app, ["tools"])
+
+    assert result.exit_code == 0
+    assert "echo_discovery" in result.output
+    assert "active_scope_check" in result.output
+
+
+def test_tool_run_command_executes_and_records_result(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_path, project_root=tmp_path)
+    scope = build_scope("https://example.com", config.safety)
+    record = create_run("https://example.com", config, scope=scope.to_dict())
+    store = MemoryStore(record.db_path)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "tool-run",
+            record.run_id,
+            "echo_discovery",
+            '{"host":"api.example.com","scheme":"https"}',
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    tool_run = store.fetch_one(
+        "SELECT tool_name, status FROM tool_runs WHERE tool_name = ?",
+        ("echo_discovery",),
+    )
+    asset = store.fetch_one(
+        "SELECT host, scope_status FROM assets WHERE host = ?",
+        ("api.example.com",),
+    )
+    assert tool_run == {"tool_name": "echo_discovery", "status": "ok"}
+    assert asset == {"host": "api.example.com", "scope_status": "in_scope"}
