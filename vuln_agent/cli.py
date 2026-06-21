@@ -6,9 +6,11 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.prompt import Prompt
 from rich.table import Table
 
 from vuln_agent import __version__
+from vuln_agent.agent import AgentRunResult, ConversationPlanner, run_agent_intent
 from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
@@ -48,6 +50,97 @@ def main(
     ] = False,
 ) -> None:
     _ = version
+
+
+@app.command("agent")
+def agent_chat(
+    message: Annotated[
+        str | None,
+        typer.Argument(help="Natural-language task. Omit it to start an interactive session."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+) -> None:
+    """Start the LLM-driven conversational vulnerability agent."""
+
+    try:
+        app_config = load_config(config)
+        planner = create_conversation_planner(app_config.llm)
+    except (ValueError, LLMConfigError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        console.print("请先在 .env/config.yaml 中配置可用的 LLM API。")
+        raise typer.Exit(code=2) from exc
+
+    if message:
+        handle_agent_message(planner, message, app_config)
+        return
+
+    console.print("[bold]vuln-agent 对话模式已启动。[/bold]")
+    console.print("请用自然语言描述目标和授权情况；输入 exit 或 quit 退出。")
+    while True:
+        user_message = Prompt.ask("[bold cyan]你[/bold cyan]").strip()
+        if user_message.lower() in {"exit", "quit", "q", "退出"}:
+            console.print("已退出。")
+            return
+        if not user_message:
+            continue
+        handle_agent_message(planner, user_message, app_config)
+
+
+def create_conversation_planner(llm_config: dict[str, object]) -> ConversationPlanner:
+    return ConversationPlanner(llm_config)
+
+
+def handle_agent_message(planner: ConversationPlanner, message: str, app_config: object) -> None:
+    try:
+        intent = planner.plan(message)
+    except (ValueError, LLMConfigError) as exc:
+        console.print(f"[red]LLM 无法生成可执行计划：{exc}[/red]")
+        return
+
+    if intent.needs_clarification:
+        console.print(f"[yellow]{intent.clarification_question or '请补充目标和授权信息。'}[/yellow]")
+        return
+
+    plan_table = Table(title="Agent Plan")
+    plan_table.add_column("Field")
+    plan_table.add_column("Value")
+    plan_table.add_row("target", str(intent.target))
+    plan_table.add_row("authorized", str(intent.authorization_ack))
+    plan_table.add_row("profile", intent.scan_profile)
+    plan_table.add_row("external_tools", str(intent.external_tools or intent.scan_profile == "full"))
+    plan_table.add_row("nuclei", str(intent.nuclei or intent.scan_profile == "full"))
+    plan_table.add_row("report", str(intent.generate_report))
+    plan_table.add_row("reason", intent.rationale or "-")
+    console.print(plan_table)
+
+    try:
+        result = run_agent_intent(intent, app_config)
+    except Exception as exc:
+        console.print(f"[red]Agent 执行失败：{exc}[/red]")
+        return
+    print_agent_result(result)
+
+
+def print_agent_result(result: AgentRunResult) -> None:
+    table = Table(title="Agent Result")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("run_id", result.run_id)
+    table.add_row("target", result.target)
+    table.add_row("status", result.status)
+    table.add_row("findings", str(result.findings))
+    table.add_row("tool_failures", str(result.tool_failures))
+    table.add_row("run_dir", str(result.run_dir))
+    table.add_row("report_md", str(result.report_markdown or "-"))
+    table.add_row("report_json", str(result.report_json or "-"))
+    if result.history_summary:
+        table.add_row("history", json.dumps(result.history_summary, ensure_ascii=False))
+    for note in result.notes:
+        table.add_row("note", note)
+    console.print(table)
 
 
 @app.command()
