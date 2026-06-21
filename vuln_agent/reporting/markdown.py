@@ -19,6 +19,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     render_assets(lines, report)
     render_endpoints(lines, report)
     render_findings(lines, report)
+    render_feedback(lines, report)
     render_tool_runs(lines, report)
     render_failures(lines, report)
     return "\n".join(lines).rstrip() + "\n"
@@ -178,6 +179,27 @@ def render_tool_runs(lines: list[str], report: dict[str, Any]) -> None:
                 item.get("stderr_path") or "-",
             ]
             for item in tool_runs.get("items", [])[:100]
+        ],
+    )
+
+
+def render_feedback(lines: list[str], report: dict[str, Any]) -> None:
+    feedback = report.get("feedback", [])
+    lines.extend(["## 人工反馈", ""])
+    if not feedback:
+        lines.extend(["No human feedback was recorded.", ""])
+        return
+    render_table(
+        lines,
+        ["Finding", "Verdict", "Note", "Created"],
+        [
+            [
+                str(item.get("finding_id", "")),
+                item.get("verdict", ""),
+                item.get("note") or "-",
+                item.get("created_at", ""),
+            ]
+            for item in feedback
         ],
     )
 

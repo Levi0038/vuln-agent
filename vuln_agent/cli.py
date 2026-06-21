@@ -10,6 +10,8 @@ from rich.table import Table
 
 from vuln_agent import __version__
 from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
+from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
+from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
 from vuln_agent.analysis.template_selector import select_nuclei_templates
 from vuln_agent.auth import AuthProfile, load_auth_profiles
 from vuln_agent.config import load_config
@@ -573,6 +575,69 @@ def surface(
     console.print(table)
 
 
+@app.command("openapi-import")
+def openapi_import(
+    run_id: Annotated[str, typer.Argument(help="Run id to import OpenAPI endpoints into.")],
+    source: Annotated[str, typer.Argument(help="OpenAPI/Swagger JSON/YAML file path or URL.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Base URL to use when the document has no servers/host."),
+    ] = None,
+) -> None:
+    """Import endpoints and parameters from an OpenAPI/Swagger document."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+        document = load_openapi_document(source)
+        endpoints = extract_openapi_endpoints(document, base_url)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    endpoint_count = 0
+    parameter_count = 0
+    for endpoint in endpoints:
+        endpoint_id = store.insert_endpoint(
+            run_id=run_id,
+            method=endpoint.method,
+            url=endpoint.url,
+            source="openapi_import",
+        )
+        endpoint_count += 1
+        for parameter in endpoint.parameters:
+            store.insert_parameter(
+                endpoint_id=endpoint_id,
+                name=str(parameter["name"]),
+                location=str(parameter["location"]),
+                sample_value=parameter.get("sample_value"),
+                inferred_type=parameter.get("inferred_type"),
+            )
+            parameter_count += 1
+    store.insert_observation(
+        run_id=run_id,
+        source_tool="openapi_import",
+        observation_type="openapi_import_summary",
+        value={"source": source, "endpoints": endpoint_count, "parameters": parameter_count},
+        confidence=0.9,
+    )
+
+    table = Table(title="OpenAPI Import")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("run_id", run_id)
+    table.add_row("source", source)
+    table.add_row("endpoints", str(endpoint_count))
+    table.add_row("parameters", str(parameter_count))
+    console.print(table)
+
+
 @app.command("safe-scan")
 def safe_scan(
     run_id: Annotated[str, typer.Argument(help="Run id to scan with low-risk checks.")],
@@ -784,6 +849,103 @@ def business_scan(
     table.add_row("profiles", ", ".join(profiles))
     table.add_row("endpoints", str(len(endpoints)))
     table.add_row("findings", str(len(execution.result.output.get("findings", []))))
+    console.print(table)
+
+
+@app.command()
+def compare(
+    run_id: Annotated[str, typer.Argument(help="Current run id to compare.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    baseline_run_id: Annotated[
+        str | None,
+        typer.Option("--baseline-run-id", help="Baseline run id. Defaults to latest same-target run."),
+    ] = None,
+) -> None:
+    """Compare current findings against an earlier run."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    if baseline_run_id:
+        baseline_db = app_config.runs_dir / baseline_run_id / "run.db"
+    else:
+        baseline_db = find_latest_baseline_run(
+            app_config.runs_dir,
+            run_id,
+            str(metadata.get("target")),
+        )
+    if baseline_db is None or not baseline_db.exists():
+        console.print("[red]No baseline run database found.[/red]")
+        raise typer.Exit(code=1)
+
+    result = compare_runs(store, run_id, baseline_db)
+    store.insert_observation(
+        run_id=run_id,
+        source_tool="history_compare",
+        observation_type="history_compare",
+        value=result,
+        confidence=1.0,
+    )
+
+    table = Table(title="History Compare")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("baseline_run_id", str(result["baseline_run_id"]))
+    table.add_row("current_run_id", run_id)
+    for key, value in result["summary"].items():
+        table.add_row(str(key), str(value))
+    console.print(table)
+
+
+@app.command("finding-feedback")
+def finding_feedback(
+    run_id: Annotated[str, typer.Argument(help="Run id that owns the finding.")],
+    finding_id: Annotated[int, typer.Argument(help="Finding id to annotate.")],
+    verdict: Annotated[
+        str,
+        typer.Argument(help="Feedback verdict: accepted, false_positive, or needs_review."),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    note: Annotated[
+        str | None,
+        typer.Option("--note", help="Human review note."),
+    ] = None,
+) -> None:
+    """Record human feedback for a finding."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    try:
+        feedback_id = store.insert_finding_feedback(run_id, finding_id, verdict, note)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    table = Table(title="Finding Feedback")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("feedback_id", str(feedback_id))
+    table.add_row("run_id", run_id)
+    table.add_row("finding_id", str(finding_id))
+    table.add_row("verdict", verdict)
+    table.add_row("note", note or "-")
     console.print(table)
 
 

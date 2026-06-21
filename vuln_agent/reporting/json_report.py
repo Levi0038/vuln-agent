@@ -58,6 +58,16 @@ def build_report_data(
         """,
         (run_id,),
     )
+    feedback = fetch_all(
+        store,
+        """
+        SELECT finding_id, dedup_key, evidence_hash, verdict, note, created_at
+        FROM finding_feedback
+        WHERE run_id = ?
+        ORDER BY id
+        """,
+        (run_id,),
+    )
     workflow_steps = store.list_workflow_steps(run_id)
     observations = fetch_recent_observations(store, run_id)
     failures = summarize_failures(tool_runs, workflow_steps)
@@ -98,6 +108,7 @@ def build_report_data(
         "workflow_steps": workflow_steps,
         "observations": observations,
         "artifacts": artifacts,
+        "feedback": feedback,
         "failures_and_limitations": failures,
     }
 

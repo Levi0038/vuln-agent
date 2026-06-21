@@ -553,6 +553,71 @@ class MemoryStore:
             connection.commit()
             return int(cursor.lastrowid)
 
+    def insert_finding_feedback(
+        self,
+        run_id: str,
+        finding_id: int,
+        verdict: str,
+        note: str | None = None,
+    ) -> int:
+        if verdict not in {"accepted", "false_positive", "needs_review"}:
+            raise ValueError("verdict must be accepted, false_positive, or needs_review.")
+        with self.connect() as connection:
+            finding = connection.execute(
+                """
+                SELECT dedup_key, evidence_hash
+                FROM findings
+                WHERE id = ? AND run_id = ?
+                """,
+                (finding_id, run_id),
+            ).fetchone()
+            if finding is None:
+                raise ValueError(f"Finding not found for run {run_id}: {finding_id}")
+            cursor = connection.execute(
+                """
+                INSERT INTO finding_feedback(
+                    run_id, finding_id, dedup_key, evidence_hash, verdict, note
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    finding_id,
+                    finding["dedup_key"],
+                    finding["evidence_hash"],
+                    verdict,
+                    note,
+                ),
+            )
+            if verdict == "false_positive":
+                connection.execute(
+                    """
+                    UPDATE findings
+                    SET status = 'false_positive',
+                        confidence = 'false_positive',
+                        verification_note = COALESCE(?, verification_note)
+                    WHERE id = ? AND run_id = ?
+                    """,
+                    (note, finding_id, run_id),
+                )
+            connection.commit()
+            return int(cursor.lastrowid)
+
+    def list_finding_feedback(self, run_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT id, finding_id, dedup_key, evidence_hash, verdict, note, created_at
+                    FROM finding_feedback
+                    WHERE run_id = ?
+                    ORDER BY id
+                    """,
+                    (run_id,),
+                ).fetchall()
+            ]
+
     def fetch_one(self, query: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         with self.connect() as connection:
             row = connection.execute(query, params).fetchone()
@@ -620,6 +685,34 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_workflow_steps_run_status
         ON workflow_steps(run_id, status)
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS finding_feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            finding_id INTEGER NOT NULL,
+            dedup_key TEXT,
+            evidence_hash TEXT,
+            verdict TEXT NOT NULL,
+            note TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
+            FOREIGN KEY (finding_id) REFERENCES findings(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_finding_feedback_run
+        ON finding_feedback(run_id, finding_id)
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_finding_feedback_dedup
+        ON finding_feedback(dedup_key)
         """
     )
 
