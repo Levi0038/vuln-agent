@@ -36,6 +36,7 @@ def test_default_registry_lists_stage3_tools() -> None:
         "failing_tool",
         "katana",
         "nmap",
+        "nuclei",
         "pd_httpx",
         "playwright_crawl",
         "robots_probe",

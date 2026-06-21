@@ -1,0 +1,111 @@
+# nuclei 自动模板选择映射。第一版保持保守：优先暴露、错误配置和常见 CVE。
+technologies:
+  wordpress:
+    aliases: [wordpress, wp-content, wp-includes, wp-json, wp-login]
+    categories: [cms]
+    tags: [wordpress, wp, exposure, cve]
+    template_paths: [http/exposures/, http/cves/]
+    path_keywords: [wp-login, wp-admin, wp-content, wp-json]
+  drupal:
+    aliases: [drupal]
+    categories: [cms]
+    tags: [drupal, exposure, cve]
+    template_paths: [http/exposures/, http/cves/]
+  joomla:
+    aliases: [joomla]
+    categories: [cms]
+    tags: [joomla, exposure, cve]
+    template_paths: [http/exposures/, http/cves/]
+  spring:
+    aliases: [spring, springboot, actuator]
+    categories: [java, debug]
+    tags: [spring, springboot, actuator, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+    path_keywords: [actuator]
+  swagger:
+    aliases: [swagger, openapi, api-docs]
+    categories: [api]
+    tags: [swagger, openapi, exposure, misconfig]
+    template_paths: [http/exposures/, http/misconfiguration/]
+    path_keywords: [swagger, openapi, api-docs]
+  php:
+    aliases: [php]
+    categories: [php]
+    tags: [php, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+    path_keywords: [.php, phpinfo]
+  phpmyadmin:
+    aliases: [phpmyadmin]
+    categories: [php]
+    tags: [phpmyadmin, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/default-logins/, http/cves/]
+  nginx:
+    aliases: [nginx, openresty]
+    categories: [web_server]
+    tags: [nginx, misconfig, exposure, cve]
+    template_paths: [http/misconfiguration/, http/exposures/, http/cves/]
+  apache:
+    aliases: [apache, httpd]
+    categories: [web_server]
+    tags: [apache, misconfig, exposure, cve]
+    template_paths: [http/misconfiguration/, http/exposures/, http/cves/]
+  iis:
+    aliases: [iis, asp.net]
+    categories: [web_server]
+    tags: [iis, asp, misconfig, exposure, cve]
+    template_paths: [http/misconfiguration/, http/exposures/, http/cves/]
+  tomcat:
+    aliases: [tomcat]
+    categories: [java]
+    tags: [tomcat, java, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+  jenkins:
+    aliases: [jenkins]
+    categories: [admin]
+    tags: [jenkins, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+  gitlab:
+    aliases: [gitlab]
+    categories: [admin]
+    tags: [gitlab, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+  grafana:
+    aliases: [grafana]
+    categories: [admin]
+    tags: [grafana, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+  kibana:
+    aliases: [kibana]
+    categories: [admin]
+    tags: [kibana, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+  nacos:
+    aliases: [nacos]
+    categories: [admin]
+    tags: [nacos, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+  nodejs:
+    aliases: [nodejs, node.js, express]
+    categories: [nodejs]
+    tags: [nodejs, express, exposure, misconfig, cve]
+    template_paths: [http/exposures/, http/misconfiguration/, http/cves/]
+
+endpoint_labels:
+  admin:
+    tags: [exposure, misconfig, default-login]
+    template_paths: [http/exposures/, http/misconfiguration/, http/default-logins/]
+  api:
+    tags: [api, exposure, misconfig]
+    template_paths: [http/exposures/, http/misconfiguration/]
+  upload:
+    tags: [upload, exposure, misconfig]
+    template_paths: [http/exposures/, http/misconfiguration/]
+  debug:
+    tags: [debug, exposure, misconfig]
+    template_paths: [http/exposures/, http/misconfiguration/]
+  config:
+    tags: [exposure, config, misconfig]
+    template_paths: [http/exposures/, http/misconfiguration/]
+  js:
+    tags: [exposure, token, javascript]
+    template_paths: [http/exposures/]

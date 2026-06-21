@@ -16,6 +16,8 @@ def test_load_default_config_when_file_missing(tmp_path: Path) -> None:
     assert config.safety["max_depth"] is None
     assert config.safety["max_requests_per_second"] == 2
     assert config.safety["default_ports"] == []
+    assert config.nuclei["rate_limit"] == 2
+    assert "exposure" in config.nuclei["tags"]
 
 
 def test_load_config_merges_defaults(tmp_path: Path) -> None:

@@ -10,6 +10,7 @@ from rich.table import Table
 
 from vuln_agent import __version__
 from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
+from vuln_agent.analysis.template_selector import select_nuclei_templates
 from vuln_agent.config import load_config
 from vuln_agent.llm import LLMConfigError, check_llm_connection
 from vuln_agent.llm.client import api_key_display_value
@@ -549,6 +550,92 @@ def safe_scan(
     table.add_row("status", execution.result.status.value)
     table.add_row("error", execution.result.error_type.value if execution.result.error_type else "-")
     table.add_row("findings", str(len(execution.result.output.get("findings", []))))
+    console.print(table)
+
+
+@app.command("nuclei-scan")
+def nuclei_scan(
+    run_id: Annotated[str, typer.Argument(help="Run id to scan with nuclei.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve active nuclei scanning for in-scope targets."),
+    ] = False,
+) -> None:
+    """Run stage 7 nuclei template scanning."""
+
+    if not approved:
+        console.print("[red]nuclei-scan requires --approved.[/red]")
+        raise typer.Exit(code=2)
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    db_path = Path(str(metadata["db_path"]))
+    store = MemoryStore(db_path)
+    store.initialize()
+    endpoint_urls = fetch_endpoint_urls(store, run_id)
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope_from_metadata(metadata),
+        approved=True,
+    )
+    nuclei_config = app_config.nuclei
+    selection_plan = select_nuclei_templates(
+        store=store,
+        run_id=run_id,
+        nuclei_config=nuclei_config,
+        project_root=app_config.project_root,
+    )
+    store.insert_observation(
+        run_id=run_id,
+        source_tool="nuclei_selector",
+        observation_type="nuclei_template_plan",
+        value=selection_plan.to_observation(),
+        confidence=0.85,
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=store,
+        risk_policy=RiskPolicy(
+            allow_passive=True,
+            allow_active=True,
+            allow_intrusive=False,
+        ),
+    )
+    execution = executor.execute(
+        "nuclei",
+        {
+            "url": str(metadata["target"]),
+            "endpoint_urls": endpoint_urls,
+            "templates": selection_plan.templates,
+            "tags": selection_plan.tags,
+            "exclude_tags": selection_plan.exclude_tags,
+            "severity": nuclei_config.get("severity", []),
+            "rate_limit": nuclei_config.get("rate_limit", 2),
+            "max_targets": nuclei_config.get("max_targets", 100),
+        },
+        context,
+    )
+
+    table = Table(title="Nuclei Scan Results")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("tool_run_id", str(execution.tool_run_id))
+    table.add_row("status", execution.result.status.value)
+    table.add_row("error", execution.result.error_type.value if execution.result.error_type else "-")
+    table.add_row("findings", str(len(execution.result.output.get("findings", []))))
+    table.add_row("selection_mode", selection_plan.mode)
+    table.add_row("selected_templates", str(len(selection_plan.templates)))
+    table.add_row("selected_tags", ", ".join(selection_plan.tags) or "-")
     console.print(table)
 
 

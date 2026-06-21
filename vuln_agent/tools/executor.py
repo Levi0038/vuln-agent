@@ -219,6 +219,20 @@ class ToolExecutor:
                 )
         for finding in result.output.get("findings", []):
             if isinstance(finding, dict):
+                endpoint_id = finding.get("endpoint_id")
+                if endpoint_id is None and finding.get("url"):
+                    endpoint_row = self.store.fetch_one(
+                        """
+                        SELECT id
+                        FROM endpoints
+                        WHERE run_id = ? AND url = ?
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (context.run_id, str(finding["url"])),
+                    )
+                    if endpoint_row:
+                        endpoint_id = int(endpoint_row["id"])
                 self.store.insert_finding(
                     run_id=context.run_id,
                     title=str(finding["title"]),
@@ -227,6 +241,7 @@ class ToolExecutor:
                     evidence=dict(finding.get("evidence", {})),
                     status=str(finding.get("status", "informational")),
                     url=finding.get("url"),
+                    endpoint_id=int(endpoint_id) if endpoint_id is not None else None,
                     tool_run_id=tool_run_id,
                 )
 

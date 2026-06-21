@@ -41,6 +41,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_retries": 2,
         "temperature": 0.1,
     },
+    "nuclei": {
+        "templates": [],
+        "tags": ["exposure", "misconfig", "cve"],
+        "severity": ["low", "medium", "high", "critical"],
+        "rate_limit": 2,
+        "max_targets": 100,
+        "template_selection": {
+            "enabled": True,
+            "mapping_path": "vuln_agent/data/nuclei_template_mapping.yaml",
+            "templates_root": "",
+            "max_templates": 80,
+            "max_tags": 20,
+            "min_score": 20,
+            "fallback_tags": ["exposure", "misconfig", "cve"],
+            "excluded_tags": ["dos", "fuzz", "intrusive", "bruteforce"],
+        },
+    },
 }
 
 SENSITIVE_CONFIG_KEYS = {"api_key", "token", "secret", "password", "authorization"}
@@ -88,6 +105,10 @@ class AppConfig:
     @property
     def llm(self) -> dict[str, Any]:
         return dict(self.data.get("llm", DEFAULT_CONFIG["llm"]))
+
+    @property
+    def nuclei(self) -> dict[str, Any]:
+        return dict(self.data.get("nuclei", DEFAULT_CONFIG["nuclei"]))
 
     def sanitized_data(self) -> dict[str, Any]:
         return sanitize_config(self.data)
