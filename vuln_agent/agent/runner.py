@@ -17,6 +17,7 @@ from vuln_agent.analysis.llm_reasoning import (
     persist_llm_finding_hypotheses,
     persist_reflection_finding_hypotheses,
 )
+from vuln_agent.analysis.research import build_research_context
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
 from vuln_agent.analysis.traffic_import import load_traffic_requests, persist_imported_requests
 from vuln_agent.auth import load_auth_profiles
@@ -89,6 +90,12 @@ def run_agent_conversation(
         "llm_safe_context": {},
         "tool_catalog": build_tool_catalog(registry),
         "reasoning_cues": derive_reasoning_cues({}, intent_hints.to_state()),
+        "research_context": build_research_context(
+            {},
+            intent_hints.to_state(),
+            session_state.action_trace[-20:],
+            session_state.last_result,
+        ),
         "completed_actions": session_state.action_trace[-20:],
         "last_result": session_state.last_result,
         "session": {
@@ -114,6 +121,12 @@ def run_agent_conversation(
             state.update(build_agent_state(config, session_state.run_id, intent_hints.to_state()))
             state["last_result"] = session_state.last_result
             state["completed_actions"] = session_state.action_trace[-20:]
+            state["research_context"] = build_research_context(
+                state.get("llm_safe_context", {}),
+                intent_hints.to_state(),
+                state.get("completed_actions", []),
+                state.get("last_result"),
+            )
             state["session"] = {
                 "run_id": session_state.run_id,
                 "target": state.get("target") or session_state.target,
@@ -137,6 +150,7 @@ def run_agent_conversation(
 
     step_index = 1
     while step_index <= step_budget:
+        emit_research_progress(progress_callback, step_index, state)
         emit_progress(
             progress_callback,
             "thinking",
@@ -205,6 +219,12 @@ def run_agent_conversation(
             state.update(build_agent_state(config, last_run_id, intent_hints.to_state()))
             state["last_result"] = session_state.last_result
             state["completed_actions"] = [*state["completed_actions"], trace_item]
+            state["research_context"] = build_research_context(
+                state.get("llm_safe_context", {}),
+                intent_hints.to_state(),
+                state.get("completed_actions", []),
+                state.get("last_result"),
+            )
 
         emit_progress(
             progress_callback,
@@ -328,6 +348,12 @@ def run_agent_conversation(
 
         if last_run_id is not None:
             state.update(build_agent_state(config, last_run_id, intent_hints.to_state()))
+            state["research_context"] = build_research_context(
+                state.get("llm_safe_context", {}),
+                intent_hints.to_state(),
+                state.get("completed_actions", []),
+                state.get("last_result"),
+            )
         emit_progress(
             progress_callback,
             "action_finished",
@@ -735,11 +761,13 @@ def build_agent_state(
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
     safe_context = build_llm_safe_context(store, run_id)
+    research_context = build_research_context(safe_context, intent_hints or {})
     return {
         "run_id": run_id,
         "target": metadata.get("target"),
         "memory": summarize_run_memory(store, run_id),
         "llm_safe_context": safe_context,
+        "research_context": research_context,
         "tool_catalog": build_tool_catalog(default_registry()),
         "reasoning_cues": derive_reasoning_cues(safe_context, intent_hints or {}),
     }
@@ -913,6 +941,8 @@ def should_continue_after_budget(
     """根据证据增量判断是否值得继续让 LLM 推理。"""
     if not action_trace:
         return False
+    research_context = state.get("research_context") if isinstance(state.get("research_context"), dict) else {}
+    continuation = research_context.get("continuation") if isinstance(research_context.get("continuation"), dict) else {}
     memory = state.get("memory") if isinstance(state.get("memory"), dict) else {}
     counts = memory.get("counts") if isinstance(memory.get("counts"), dict) else {}
     endpoints = int(counts.get("endpoints", 0) or 0)
@@ -926,6 +956,10 @@ def should_continue_after_budget(
     ]
     if "generate_report" in recent_actions or "finish" in recent_actions:
         return False
+    if continuation.get("next_best_action") in {"reflect", "ask_user_or_report"}:
+        return False
+    if continuation.get("should_continue") is True:
+        return True
     if tool_runs < 4 or endpoints == 0:
         return True
     if findings > 0 and "reflect" not in recent_actions:
@@ -1068,6 +1102,28 @@ def emit_progress(
     if callback is None:
         return
     callback({"type": event_type, **payload})
+
+
+def emit_research_progress(
+    callback: AgentProgressCallback | None,
+    step_index: int,
+    state: dict[str, Any],
+) -> None:
+    research_context = state.get("research_context")
+    if not isinstance(research_context, dict):
+        return
+    hypotheses = research_context.get("hypotheses") if isinstance(research_context.get("hypotheses"), list) else []
+    continuation = research_context.get("continuation") if isinstance(research_context.get("continuation"), dict) else {}
+    top_hypothesis = next((item for item in hypotheses if isinstance(item, dict) and item.get("status") == "open"), None)
+    emit_progress(
+        callback,
+        "research_state",
+        step=step_index,
+        focus=research_context.get("focus"),
+        open_hypothesis_count=research_context.get("open_hypothesis_count"),
+        top_hypothesis=top_hypothesis,
+        continuation=continuation,
+    )
 
 
 def describe_selected_action(action: AgentAction) -> str:

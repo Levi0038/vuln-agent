@@ -16,6 +16,7 @@ from vuln_agent.tools.recon import USER_AGENT, decode_body
 
 SAFE_METHODS = {"GET", "HEAD"}
 MAX_PAYLOAD_LENGTH = 200
+MAX_PROBES = 30
 BLOCKED_PAYLOAD_PATTERNS = (
     re.compile(r"(?i)(sleep\s*\(|benchmark\s*\(|waitfor\s+delay|pg_sleep|dbms_pipe)"),
     re.compile(r"(?i)(union\s+select|into\s+outfile|load_file\s*\()"),
@@ -52,7 +53,7 @@ class LLMPayloadProbeTool(BaseTool):
         else:
             probes = []
         normalized = []
-        for item in probes[:10]:
+        for item in probes[:MAX_PROBES]:
             url = clean_string(item.get("url") or raw_input.get("url") or raw_input.get("target"))
             if not url:
                 continue
@@ -127,6 +128,7 @@ class LLMPayloadProbeTool(BaseTool):
                 "observations": len(observations),
                 "findings": len(findings),
                 "errors": len(errors),
+                "research_patterns": summarize_probe_patterns(observations, errors),
             },
         }
         if not observations and errors:
@@ -236,6 +238,13 @@ def analyze_probe_response(
         "test_status": tested.status_code,
         "status_changed": status_changed,
         "body_length_delta": body_delta,
+        "response_class": classify_response_pattern(
+            baseline.status_code,
+            tested.status_code,
+            body_delta,
+            reflected_raw,
+            reflected_decoded,
+        ),
         "payload_reflected_raw": reflected_raw,
         "payload_reflected_after_html_decode": reflected_decoded,
         "reflection_context": context,
@@ -244,6 +253,50 @@ def analyze_probe_response(
         "severity": severity,
         "confidence_score": confidence_score,
         "summary": summarize_evidence(status, context, reflected_raw, reflected_decoded),
+    }
+
+
+def classify_response_pattern(
+    baseline_status: int,
+    test_status: int,
+    body_delta: int,
+    reflected_raw: bool,
+    reflected_decoded: bool,
+) -> str:
+    if test_status >= 500 and baseline_status < 500:
+        return "server_error_triggered"
+    if test_status in {403, 406, 418, 429} and baseline_status != test_status:
+        return "possible_filter_or_waf"
+    if baseline_status != test_status:
+        return "status_changed"
+    if reflected_raw:
+        return "raw_reflection"
+    if reflected_decoded:
+        return "decoded_reflection"
+    if body_delta > 100:
+        return "body_changed"
+    return "no_obvious_difference"
+
+
+def summarize_probe_patterns(
+    observations: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+) -> dict[str, Any]:
+    classes: dict[str, int] = {}
+    parameters: dict[str, dict[str, int]] = {}
+    for item in observations:
+        value = item.get("value") if isinstance(item.get("value"), dict) else {}
+        response_class = str(value.get("response_class") or "unknown")
+        classes[response_class] = classes.get(response_class, 0) + 1
+        parameter = str(value.get("parameter") or "-")
+        bucket = parameters.setdefault(parameter, {})
+        bucket[response_class] = bucket.get(response_class, 0) + 1
+    if errors:
+        classes["probe_error"] = classes.get("probe_error", 0) + len(errors)
+    return {
+        "response_classes": classes,
+        "by_parameter": parameters,
+        "errors": len(errors),
     }
 
 

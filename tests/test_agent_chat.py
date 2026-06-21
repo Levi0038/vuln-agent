@@ -502,6 +502,8 @@ def test_agent_feeds_tool_summary_back_into_next_llm_step(tmp_path: Path, monkey
     assert state_after_tool["last_result"]["tool"] == "echo_discovery"
     assert state_after_tool["last_result"]["counts"]["endpoints"] == 0
     assert "reasoning_cues" in state_after_tool
+    assert state_after_tool["research_context"]["mode"] == "research_loop"
+    assert state_after_tool["research_context"]["hypotheses"]
     assert "tool_catalog" in state_after_tool
     assert "工具 echo_discovery 完成" in result.output
 
@@ -950,3 +952,70 @@ def test_agent_progress_prints_payload_probe_process(tmp_path: Path, monkeypatch
     assert "参数 locale" in result.output
     assert "响应片段" in result.output
     assert "原样反射" in result.output
+
+
+def test_agent_progress_prints_research_state(tmp_path: Path, monkeypatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+        encoding="utf-8",
+    )
+    fake_planner = FakePlanner(
+        [
+            AgentAction("init_run", {"target": "https://example.com", "authorization_ack": True}, "创建 run。"),
+            AgentAction("generate_report", {}, "生成报告。"),
+        ]
+    )
+    monkeypatch.setattr("vuln_agent.cli.create_conversation_planner", lambda _: fake_planner)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "我确认有授权，请帮我深入挖掘 https://example.com 的漏洞",
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "研究 焦点=" in result.output
+    assert "开放假设=" in result.output
+
+
+def test_research_context_extends_budget_for_open_hypothesis(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_path, project_root=tmp_path)
+    fake_planner = FakePlanner(
+        [
+            AgentAction("init_run", {"target": "https://example.com", "authorization_ack": True}, "创建 run。"),
+            AgentAction(
+                "run_tool",
+                {"tool_name": "echo_discovery", "tool_input": {"host": "example.com", "scheme": "https"}},
+                "验证攻击面尚未建立的假设。",
+            ),
+            AgentAction(
+                "run_tool",
+                {"tool_name": "echo_discovery", "tool_input": {"host": "example.com", "scheme": "https"}},
+                "继续补充证据。",
+            ),
+            AgentAction("generate_report", {}, "生成报告。"),
+        ]
+    )
+    events = []
+
+    result = run_agent_conversation(
+        fake_planner,
+        "我确认有授权，请深入挖掘 https://example.com 的漏洞",
+        config,
+        max_steps=2,
+        progress_callback=events.append,
+    )
+
+    assert result.run_result is not None
+    assert any(event.get("type") == "agent_budget_extended" for event in events)
+    assert any(event.get("type") == "research_state" for event in events)

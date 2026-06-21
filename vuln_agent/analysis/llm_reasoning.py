@@ -54,6 +54,7 @@ def compress_tool_execution(tool_name: str, parsed_result: dict[str, Any]) -> di
     observations = [item for item in output.get("observations", []) if isinstance(item, dict)]
     errors = [item for item in output.get("errors", []) if isinstance(item, dict)]
     endpoint_urls = [str(item.get("url") or "") for item in endpoints if item.get("url")]
+    output_summary = output.get("summary") if isinstance(output.get("summary"), dict) else {}
     summary = {
         "tool": tool_name,
         "status": parsed_result.get("status"),
@@ -68,6 +69,8 @@ def compress_tool_execution(tool_name: str, parsed_result: dict[str, Any]) -> di
         "finding_titles": [str(item.get("title") or "") for item in findings[:10] if item.get("title")],
         "security_hints": infer_security_hints(endpoint_urls, findings, observations),
     }
+    if output_summary.get("research_patterns"):
+        summary["research_patterns"] = output_summary["research_patterns"]
     payload_probe_results = extract_payload_probe_results(tool_name, observations)
     if payload_probe_results:
         summary["payload_probe_results"] = payload_probe_results

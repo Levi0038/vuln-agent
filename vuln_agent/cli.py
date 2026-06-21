@@ -476,6 +476,20 @@ def print_agent_progress(event: dict[str, Any]) -> None:
         console.print(f"[dim]{prefix}思考 {message}[/dim]")
         return
 
+    if event_type == "research_state":
+        focus = event.get("focus")
+        focus_text = "、".join(str(item) for item in focus) if isinstance(focus, list) else str(focus or "-")
+        top = event.get("top_hypothesis") if isinstance(event.get("top_hypothesis"), dict) else {}
+        continuation = event.get("continuation") if isinstance(event.get("continuation"), dict) else {}
+        title = str(top.get("title") or "等待建立研究假设")
+        reason = str(continuation.get("reason") or "")
+        console.print(
+            f"[dim]{prefix}研究 焦点={focus_text}；开放假设={event.get('open_hypothesis_count', 0)}；当前假设：{title}[/dim]"
+        )
+        if reason:
+            console.print(f"[dim]      继续依据：{compact_url(reason, 100)}[/dim]")
+        return
+
     if event_type == "action_selected":
         action = str(event.get("action") or "-")
         reasoning = str(event.get("reasoning") or "-")
