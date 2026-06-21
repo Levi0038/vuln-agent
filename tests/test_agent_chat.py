@@ -104,6 +104,11 @@ def test_agent_command_runs_workflow_from_llm_plan(
         server.shutdown()
 
     assert result.exit_code == 0
+    assert "Agent Progress" in result.output
+    assert "思考" in result.output
+    assert "决策" in result.output
+    assert "工作流" in result.output
+    assert "完成" in result.output
     assert "LLM Action Trace" in result.output
     assert "Agent Result" in result.output
     assert len(run_dirs) == 1
@@ -139,6 +144,8 @@ def test_agent_command_asks_for_authorization_before_scanning(tmp_path: Path, mo
     )
 
     assert result.exit_code == 0
+    assert "Agent Progress" in result.output
+    assert "需要输入" in result.output
     assert "请先确认授权" in result.output
     assert not (tmp_path / "runs").exists()
 

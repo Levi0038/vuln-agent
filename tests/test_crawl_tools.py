@@ -158,6 +158,19 @@ def test_katana_skips_malformed_jsonl_lines() -> None:
     assert parsed["observations"][-1]["type"] == "katana_parse_warning"
 
 
+def test_katana_parser_truncates_large_output() -> None:
+    output = "\n".join(
+        json.dumps({"request": {"endpoint": f"https://example.com/api/{index}", "method": "GET"}})
+        for index in range(5)
+    )
+
+    parsed = crawl.parse_katana_jsonl(output, max_items=2)
+
+    assert len(parsed["endpoints"]) == 2
+    assert parsed["observations"][-1]["type"] == "katana_truncated"
+    assert parsed["observations"][-1]["value"]["truncated_lines"] == 3
+
+
 def fetch_all(store: MemoryStore, query: str, params: tuple[object, ...]) -> list[dict[str, object]]:
     with store.connect() as connection:
         return [dict(row) for row in connection.execute(query, params).fetchall()]

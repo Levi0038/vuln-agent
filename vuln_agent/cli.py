@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -105,7 +105,13 @@ def create_conversation_planner(llm_config: dict[str, object]) -> ConversationPl
 
 def handle_agent_message(planner: ConversationPlanner, message: str, app_config: object) -> None:
     try:
-        result = run_agent_conversation(planner, message, app_config)
+        console.rule("[bold cyan]Agent Progress[/bold cyan]")
+        result = run_agent_conversation(
+            planner,
+            message,
+            app_config,
+            progress_callback=print_agent_progress,
+        )
     except (ValueError, LLMConfigError) as exc:
         console.print(f"[red]Agent 无法生成或执行下一步动作：{exc}[/red]")
         return
@@ -129,6 +135,90 @@ def print_agent_trace(result: AgentConversationResult) -> None:
     for index, item in enumerate(result.action_trace, start=1):
         table.add_row(str(index), str(item.get("action")), str(item.get("reasoning") or "-"))
     console.print(table)
+
+
+def print_agent_progress(event: dict[str, Any]) -> None:
+    event_type = str(event.get("type") or "")
+    message = str(event.get("message") or "")
+    step = event.get("step")
+    prefix = f"[dim][{step}][/dim] " if step else ""
+
+    if event_type == "thinking":
+        console.print(f"{prefix}[cyan]思考[/cyan] {message}")
+        return
+
+    if event_type == "action_selected":
+        action = str(event.get("action") or "-")
+        reasoning = str(event.get("reasoning") or "-")
+        console.print(f"{prefix}[bold]决策[/bold] {message}")
+        console.print(f"      [dim]action={action} reason={reasoning}[/dim]")
+        return
+
+    if event_type == "action_started":
+        console.print(f"{prefix}[yellow]执行[/yellow] {message}")
+        return
+
+    if event_type == "workflow_node_started":
+        node = str(event.get("node") or "-")
+        console.print(f"      [blue]工作流[/blue] 开始 {node}")
+        return
+
+    if event_type == "workflow_node_finished":
+        node = str(event.get("node") or "-")
+        output = event.get("output")
+        suffix = ""
+        if isinstance(output, dict) and output:
+            suffix = " " + json.dumps(output, ensure_ascii=False)
+        console.print(f"      [green]工作流[/green] 完成 {node}{suffix}")
+        return
+
+    if event_type == "workflow_tool_started":
+        node = str(event.get("node") or "-")
+        tool = str(event.get("tool") or "-")
+        console.print(f"        [blue]工具[/blue] {node} -> {tool} 开始")
+        return
+
+    if event_type == "workflow_tool_finished":
+        node = str(event.get("node") or "-")
+        tool = str(event.get("tool") or "-")
+        status = str(event.get("status") or "-")
+        counts = event.get("counts")
+        suffix = ""
+        if isinstance(counts, dict):
+            suffix = (
+                f" endpoints={counts.get('endpoints', 0)}"
+                f" params={counts.get('parameters', 0)}"
+                f" obs={counts.get('observations', 0)}"
+                f" findings={counts.get('findings', 0)}"
+            )
+        console.print(f"        [green]工具[/green] {node} -> {tool} 完成 status={status}{suffix}")
+        return
+
+    if event_type == "workflow_node_error":
+        node = str(event.get("node") or "-")
+        console.print(f"      [red]工作流[/red] {node} 失败：{message}")
+        return
+
+    if event_type == "workflow_error_recovery":
+        console.print(f"      [yellow]恢复[/yellow] {message}")
+        return
+
+    if event_type == "report_generated":
+        console.print(f"{prefix}[green]报告[/green] {message}")
+        console.print(f"      [dim]Markdown: {event.get('report_markdown')}[/dim]")
+        console.print(f"      [dim]JSON: {event.get('report_json')}[/dim]")
+        return
+
+    if event_type == "action_finished":
+        console.print(f"{prefix}[green]完成[/green] {message}")
+        return
+
+    if event_type == "needs_input":
+        console.print(f"{prefix}[yellow]需要输入[/yellow] {message}")
+        return
+
+    if message:
+        console.print(f"{prefix}{message}")
 
 
 def print_agent_result(result: AgentRunResult) -> None:

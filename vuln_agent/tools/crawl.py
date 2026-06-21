@@ -16,6 +16,7 @@ from vuln_agent.tools.recon import decode_body, fetch_url, normalize_url
 
 
 MAX_CRAWL_ITEMS = 300
+MAX_KATANA_ITEMS = 1000
 API_PATH_PATTERN = re.compile(
     r"""["'](?P<path>/(?:api|v\d+|graphql|admin|upload|auth|login|swagger|openapi)[^"' <>()\\]*)["']""",
     re.IGNORECASE,
@@ -263,13 +264,19 @@ def build_crawl_output(url: str, status_code: int, parsed: ParsedPage) -> dict[s
     }
 
 
-def parse_katana_jsonl(output: str) -> dict[str, Any]:
+def parse_katana_jsonl(output: str, max_items: int = MAX_KATANA_ITEMS) -> dict[str, Any]:
     endpoints: list[dict[str, Any]] = []
     parameters: list[dict[str, Any]] = []
     observations: list[dict[str, Any]] = []
     skipped_lines = 0
+    total_lines = 0
+    truncated_lines = 0
     for line in output.splitlines():
         if not line.strip():
+            continue
+        total_lines += 1
+        if len(endpoints) >= max_items:
+            truncated_lines += 1
             continue
         try:
             item = json.loads(line)
@@ -283,12 +290,26 @@ def parse_katana_jsonl(output: str) -> dict[str, Any]:
         status_code = item.get("response", {}).get("status_code") or item.get("status_code")
         endpoints.append({"method": method, "url": url, "status_code": status_code})
         parameters.extend(extract_query_parameters(url, method=method))
-        observations.append({"type": "katana_endpoint", "value": item, "confidence": 0.85})
+        if len(observations) < max_items:
+            observations.append({"type": "katana_endpoint", "value": item, "confidence": 0.85})
     if skipped_lines:
         observations.append(
             {
                 "type": "katana_parse_warning",
                 "value": {"skipped_lines": skipped_lines},
+                "confidence": 1.0,
+            }
+        )
+    if truncated_lines:
+        observations.append(
+            {
+                "type": "katana_truncated",
+                "value": {
+                    "total_lines": total_lines,
+                    "persisted_endpoints": len(endpoints),
+                    "truncated_lines": truncated_lines,
+                    "max_items": max_items,
+                },
                 "confidence": 1.0,
             }
         )

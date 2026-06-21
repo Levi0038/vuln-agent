@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,9 @@ from vuln_agent.reporting import build_report_data, write_json_report, write_mar
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, build_scope
 from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
+
+
+AgentProgressCallback = Callable[[dict[str, Any]], None]
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,7 @@ def run_agent_conversation(
     user_message: str,
     config: AppConfig,
     max_steps: int = 8,
+    progress_callback: AgentProgressCallback | None = None,
 ) -> AgentConversationResult:
     state: dict[str, Any] = {
         "run_id": None,
@@ -73,7 +78,14 @@ def run_agent_conversation(
     action_trace: list[dict[str, Any]] = []
     last_run_id: str | None = None
 
-    for _ in range(max_steps):
+    for step_index in range(1, max_steps + 1):
+        emit_progress(
+            progress_callback,
+            "thinking",
+            step=step_index,
+            max_steps=max_steps,
+            message=f"第 {step_index}/{max_steps} 轮：LLM 正在根据当前上下文判断下一步。",
+        )
         action = planner.next_action(user_message, state)
         trace_item = {
             "action": action.action,
@@ -82,14 +94,39 @@ def run_agent_conversation(
         }
         action_trace.append(trace_item)
         state["completed_actions"] = [*state["completed_actions"], trace_item]
+        emit_progress(
+            progress_callback,
+            "action_selected",
+            step=step_index,
+            max_steps=max_steps,
+            action=action.action,
+            reasoning=action.reasoning,
+            parameters=redact_action_parameters(action.parameters),
+            message=describe_selected_action(action),
+        )
 
         if action.action == "ask_user":
+            emit_progress(
+                progress_callback,
+                "needs_input",
+                step=step_index,
+                action=action.action,
+                message=str(action.parameters.get("message") or "请补充目标和授权信息。"),
+            )
             return AgentConversationResult(
                 needs_input=True,
                 user_message=str(action.parameters.get("message") or "请补充目标和授权信息。"),
                 action_trace=action_trace,
             )
 
+        emit_progress(
+            progress_callback,
+            "action_started",
+            step=step_index,
+            max_steps=max_steps,
+            action=action.action,
+            message=describe_action_start(action),
+        )
         if action.action == "init_run":
             last_run_id = execute_init_run(action, config, notes)
         elif action.action == "import_openapi":
@@ -103,23 +140,55 @@ def run_agent_conversation(
             execute_tool_action(action, config, last_run_id, notes)
         elif action.action == "run_workflow":
             last_run_id = require_run_id(state, last_run_id)
-            execute_workflow_action(action, config, last_run_id, notes)
+            execute_workflow_action(
+                action,
+                config,
+                last_run_id,
+                notes,
+                progress_callback=progress_callback,
+            )
         elif action.action == "reflect":
             last_run_id = require_run_id(state, last_run_id)
             execute_reflection_action(planner, user_message, state, config, last_run_id, notes)
         elif action.action == "generate_report":
             last_run_id = require_run_id(state, last_run_id)
-            generate_report_for_run(config, last_run_id)
+            report_markdown, report_json = generate_report_for_run(config, last_run_id)
+            emit_progress(
+                progress_callback,
+                "report_generated",
+                step=step_index,
+                action=action.action,
+                run_id=last_run_id,
+                report_markdown=str(report_markdown),
+                report_json=str(report_json),
+                message="报告已生成。",
+            )
         elif action.action == "compare_history":
             last_run_id = require_run_id(state, last_run_id)
             execute_history_compare(config, last_run_id, notes)
         elif action.action == "finish":
             if last_run_id is None:
+                emit_progress(
+                    progress_callback,
+                    "needs_input",
+                    step=step_index,
+                    action=action.action,
+                    message=str(action.parameters.get("message") or "还没有可汇总的扫描任务。"),
+                )
                 return AgentConversationResult(
                     needs_input=True,
                     user_message=str(action.parameters.get("message") or "还没有可汇总的扫描任务。"),
                     action_trace=action_trace,
                 )
+            emit_progress(
+                progress_callback,
+                "action_finished",
+                step=step_index,
+                max_steps=max_steps,
+                action=action.action,
+                run_id=last_run_id,
+                message="Agent 已完成本轮任务。",
+            )
             return AgentConversationResult(
                 run_result=build_agent_result(config, last_run_id, notes),
                 action_trace=action_trace,
@@ -127,6 +196,16 @@ def run_agent_conversation(
 
         if last_run_id is not None:
             state.update(build_agent_state(config, last_run_id))
+        emit_progress(
+            progress_callback,
+            "action_finished",
+            step=step_index,
+            max_steps=max_steps,
+            action=action.action,
+            run_id=last_run_id,
+            memory=state.get("memory"),
+            message=describe_action_finish(action, last_run_id, state),
+        )
 
     if last_run_id is None:
         return AgentConversationResult(
@@ -200,6 +279,7 @@ def execute_workflow_action(
     config: AppConfig,
     run_id: str,
     notes: list[str],
+    progress_callback: AgentProgressCallback | None = None,
 ) -> None:
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
@@ -221,6 +301,7 @@ def execute_workflow_action(
             run_nuclei=nuclei,
         ),
         resume=True,
+        progress_callback=progress_callback,
     )
     if state.error:
         notes.append(f"Workflow entered error recovery: {state.error.get('message')}")
@@ -450,6 +531,67 @@ def fetch_endpoint_urls(store: MemoryStore, run_id: str) -> list[str]:
             (run_id,),
         )
     ]
+
+
+def emit_progress(
+    callback: AgentProgressCallback | None,
+    event_type: str,
+    **payload: Any,
+) -> None:
+    if callback is None:
+        return
+    callback({"type": event_type, **payload})
+
+
+def describe_selected_action(action: AgentAction) -> str:
+    action_names = {
+        "ask_user": "LLM 判断还需要用户补充信息。",
+        "init_run": "LLM 决定先创建扫描任务。",
+        "import_openapi": "LLM 决定导入 OpenAPI/Swagger 文档。",
+        "import_traffic": "LLM 决定导入抓包或原始请求。",
+        "run_tool": f"LLM 决定调用细粒度工具 {clean_parameter(action.parameters.get('tool_name')) or '-'}。",
+        "run_workflow": "LLM 决定运行多阶段扫描工作流。",
+        "reflect": "LLM 决定先反思已有证据并调整策略。",
+        "generate_report": "LLM 决定生成报告。",
+        "compare_history": "LLM 决定对比历史扫描结果。",
+        "finish": "LLM 判断任务可以收尾。",
+    }
+    return action_names.get(action.action, f"LLM 决定执行 {action.action}。")
+
+
+def describe_action_start(action: AgentAction) -> str:
+    if action.action == "init_run":
+        target = clean_parameter(action.parameters.get("target")) or "-"
+        return f"正在为目标 {target} 初始化 run。"
+    if action.action == "run_workflow":
+        profile = action.parameters.get("scan_profile") or "standard"
+        external = bool(action.parameters.get("external_tools", False)) or str(profile).lower() == "full"
+        nuclei = bool(action.parameters.get("nuclei", False)) or str(profile).lower() == "full"
+        return f"正在运行 {profile} 工作流，external_tools={external}, nuclei={nuclei}。"
+    if action.action == "run_tool":
+        tool = clean_parameter(action.parameters.get("tool_name")) or "-"
+        return f"正在调用工具 {tool}。"
+    if action.action == "reflect":
+        return "正在让 LLM 基于工具结果生成假设和下一步策略。"
+    if action.action == "generate_report":
+        return "正在整理 observations/findings 并生成报告。"
+    return f"正在执行动作 {action.action}。"
+
+
+def describe_action_finish(
+    action: AgentAction,
+    run_id: str | None,
+    state: dict[str, Any],
+) -> str:
+    memory = state.get("memory")
+    counts = memory.get("counts", {}) if isinstance(memory, dict) else {}
+    if counts:
+        return (
+            f"动作 {action.action} 完成。run_id={run_id or '-'}；"
+            f"assets={counts.get('assets', 0)}, endpoints={counts.get('endpoints', 0)}, "
+            f"findings={counts.get('findings', 0)}, tool_runs={counts.get('tool_runs', 0)}。"
+        )
+    return f"动作 {action.action} 完成。run_id={run_id or '-'}。"
 
 
 def import_openapi_for_run(

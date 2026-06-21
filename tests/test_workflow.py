@@ -56,6 +56,31 @@ def test_workflow_runs_complete_low_risk_flow_and_persists_steps(tmp_path: Path)
     assert finding_count["count"] >= 5
 
 
+def test_workflow_emits_tool_progress_events(tmp_path: Path) -> None:
+    server, target_url = start_server()
+    events = []
+    try:
+        _, config, record, metadata, store = create_test_run(tmp_path, target_url)
+
+        run_workflow(
+            run_id=record.run_id,
+            target=target_url,
+            run_dir=record.run_dir,
+            store=store,
+            config=config,
+            scope=scope_from_metadata(metadata),
+            options=WorkflowOptions(approved_active=False),
+            progress_callback=events.append,
+        )
+    finally:
+        server.shutdown()
+
+    event_types = [event["type"] for event in events]
+    assert "workflow_tool_started" in event_types
+    assert "workflow_tool_finished" in event_types
+    assert any(event.get("tool") == "site_crawl" for event in events)
+
+
 def test_workflow_resume_skips_completed_nodes(tmp_path: Path) -> None:
     server, target_url = start_server()
     try:

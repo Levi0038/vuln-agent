@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ class WorkflowState:
     config: AppConfig
     scope: Scope
     options: WorkflowOptions = field(default_factory=WorkflowOptions)
+    progress_callback: Callable[[dict[str, Any]], None] | None = None
     current_node: WorkflowNode = WorkflowNode.INIT
     completed_nodes: list[str] = field(default_factory=list)
     error: dict[str, Any] | None = None

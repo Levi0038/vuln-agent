@@ -301,16 +301,57 @@ def execute_tools(
     )
     results = []
     for tool_name, tool_input in tool_inputs:
+        emit_node_progress(
+            state,
+            "workflow_tool_started",
+            tool=tool_name,
+            message=f"开始执行工具 {tool_name}",
+        )
         execution = executor.execute(tool_name, tool_input, context)
+        entity_counts = summarize_tool_result(execution.result.output)
+        emit_node_progress(
+            state,
+            "workflow_tool_finished",
+            tool=tool_name,
+            tool_run_id=execution.tool_run_id,
+            status=execution.result.status.value,
+            error_type=execution.result.error_type.value if execution.result.error_type else None,
+            counts=entity_counts,
+            message=f"工具 {tool_name} 执行完成",
+        )
         results.append(
             {
                 "tool": tool_name,
                 "tool_run_id": execution.tool_run_id,
                 "status": execution.result.status.value,
                 "error_type": execution.result.error_type.value if execution.result.error_type else None,
+                "counts": entity_counts,
             }
         )
     return {"tools": results}
+
+
+def emit_node_progress(state: WorkflowState, event_type: str, **payload: Any) -> None:
+    if state.progress_callback is None:
+        return
+    state.progress_callback(
+        {
+            "type": event_type,
+            "run_id": state.run_id,
+            "node": state.current_node.value,
+            **payload,
+        }
+    )
+
+
+def summarize_tool_result(output: dict[str, Any]) -> dict[str, int]:
+    return {
+        "assets": len(output.get("assets", [])),
+        "endpoints": len(output.get("endpoints", [])),
+        "parameters": len(output.get("parameters", [])),
+        "observations": len(output.get("observations", [])),
+        "findings": len(output.get("findings", [])),
+    }
 
 
 def persist_skip(state: WorkflowState, node_name: str, reason: str) -> dict[str, Any]:
