@@ -162,6 +162,7 @@ def expected_nodes() -> list[WorkflowNode]:
         WorkflowNode.SURFACE_MODEL,
         WorkflowNode.SCAN_PLAN,
         WorkflowNode.SAFE_SCAN,
+        WorkflowNode.BUSINESS_SCAN,
         WorkflowNode.VERIFY,
         WorkflowNode.TRIAGE,
         WorkflowNode.REPORT,

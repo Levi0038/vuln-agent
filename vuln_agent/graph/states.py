@@ -19,6 +19,7 @@ class WorkflowNode(StrEnum):
     SURFACE_MODEL = "SURFACE_MODEL"
     SCAN_PLAN = "SCAN_PLAN"
     SAFE_SCAN = "SAFE_SCAN"
+    BUSINESS_SCAN = "BUSINESS_SCAN"
     VERIFY = "VERIFY"
     TRIAGE = "TRIAGE"
     REPORT = "REPORT"
@@ -35,6 +36,7 @@ WORKFLOW_ORDER = (
     WorkflowNode.SURFACE_MODEL,
     WorkflowNode.SCAN_PLAN,
     WorkflowNode.SAFE_SCAN,
+    WorkflowNode.BUSINESS_SCAN,
     WorkflowNode.VERIFY,
     WorkflowNode.TRIAGE,
     WorkflowNode.REPORT,

@@ -11,6 +11,7 @@ from rich.table import Table
 from vuln_agent import __version__
 from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
 from vuln_agent.analysis.template_selector import select_nuclei_templates
+from vuln_agent.auth import AuthProfile, load_auth_profiles
 from vuln_agent.config import load_config
 from vuln_agent.graph import WorkflowOptions, run_workflow
 from vuln_agent.llm import LLMConfigError, check_llm_connection
@@ -718,6 +719,74 @@ def nuclei_scan(
     console.print(table)
 
 
+@app.command("business-scan")
+def business_scan(
+    run_id: Annotated[str, typer.Argument(help="Run id to test with authenticated API replay.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve safe authenticated replay checks."),
+    ] = False,
+    allow_unsafe_methods: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unsafe-methods",
+            help="Also replay non-GET/HEAD/OPTIONS endpoints. Disabled by default.",
+        ),
+    ] = False,
+) -> None:
+    """Run stage 11 authenticated business-logic checks."""
+
+    if not approved:
+        console.print("[red]business-scan requires --approved for authenticated replay checks.[/red]")
+        raise typer.Exit(code=2)
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+        profiles = load_auth_profiles(app_config.auth, app_config.project_root)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    if len(profiles) < 2:
+        console.print("[red]business-scan requires at least two auth.profiles entries.[/red]")
+        raise typer.Exit(code=2)
+
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    endpoints = fetch_endpoints(store, run_id)
+    auth_config = app_config.auth
+    mutation_config = auth_config.get("parameter_mutation", {})
+    if not isinstance(mutation_config, dict):
+        mutation_config = {}
+    execution = execute_business_scan(
+        run_id=run_id,
+        metadata=metadata,
+        store=store,
+        profiles=profiles,
+        endpoints=endpoints,
+        allow_unsafe_methods=allow_unsafe_methods
+        or bool(auth_config.get("allow_unsafe_methods", False)),
+        parameter_mutation=bool(mutation_config.get("enabled", True)),
+        max_mutations_per_endpoint=int(mutation_config.get("max_mutations_per_endpoint", 3)),
+        max_endpoints=int(auth_config.get("max_replay_endpoints", 100)),
+    )
+
+    table = Table(title="Business Logic Scan Results")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("tool_run_id", str(execution.tool_run_id))
+    table.add_row("status", execution.result.status.value)
+    table.add_row("error", execution.result.error_type.value if execution.result.error_type else "-")
+    table.add_row("profiles", ", ".join(profiles))
+    table.add_row("endpoints", str(len(endpoints)))
+    table.add_row("findings", str(len(execution.result.output.get("findings", []))))
+    console.print(table)
+
+
 def execute_workflow_for_metadata(
     *,
     run_id: str,
@@ -789,6 +858,67 @@ def fetch_endpoint_urls(store: MemoryStore, run_id: str) -> list[str]:
             (run_id,),
         ).fetchall()
     return [str(row["url"]) for row in rows]
+
+
+def fetch_endpoints(store: MemoryStore, run_id: str) -> list[dict[str, object]]:
+    with store.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, method, url
+            FROM endpoints
+            WHERE run_id = ?
+            ORDER BY id
+            LIMIT 500
+            """,
+            (run_id,),
+        ).fetchall()
+    return [
+        {"endpoint_id": int(row["id"]), "method": str(row["method"]), "url": str(row["url"])}
+        for row in rows
+    ]
+
+
+def execute_business_scan(
+    *,
+    run_id: str,
+    metadata: dict[str, object],
+    store: MemoryStore,
+    profiles: dict[str, AuthProfile],
+    endpoints: list[dict[str, object]],
+    allow_unsafe_methods: bool,
+    parameter_mutation: bool,
+    max_mutations_per_endpoint: int,
+    max_endpoints: int,
+):
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope_from_metadata(metadata),
+        approved=True,
+        auth_profiles=profiles,
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=store,
+        risk_policy=RiskPolicy(
+            allow_passive=True,
+            allow_active=True,
+            allow_intrusive=False,
+        ),
+    )
+    return executor.execute(
+        "business_logic",
+        {
+            "url": str(metadata["target"]),
+            "endpoints": endpoints,
+            "profile_names": sorted(profiles),
+            "allow_unsafe_methods": allow_unsafe_methods,
+            "parameter_mutation": parameter_mutation,
+            "max_mutations_per_endpoint": max_mutations_per_endpoint,
+            "max_endpoints": max_endpoints,
+        },
+        context,
+    )
 
 
 def scope_from_metadata(metadata: dict[str, object]) -> Scope:

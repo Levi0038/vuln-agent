@@ -5,6 +5,7 @@ from typing import Any
 
 from vuln_agent.analysis.attack_surface import build_attack_surface, persist_attack_surface
 from vuln_agent.analysis.template_selector import select_nuclei_templates
+from vuln_agent.auth import load_auth_profiles
 from vuln_agent.graph.states import WorkflowNode, WorkflowState
 from vuln_agent.safety import RiskPolicy
 from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
@@ -22,6 +23,7 @@ def run_node(node: WorkflowNode, state: WorkflowState) -> dict[str, Any]:
         WorkflowNode.SURFACE_MODEL: surface_node,
         WorkflowNode.SCAN_PLAN: scan_plan_node,
         WorkflowNode.SAFE_SCAN: safe_scan_node,
+        WorkflowNode.BUSINESS_SCAN: business_scan_node,
         WorkflowNode.VERIFY: verify_node,
         WorkflowNode.TRIAGE: triage_node,
         WorkflowNode.REPORT: report_node,
@@ -147,6 +149,60 @@ def safe_scan_node(state: WorkflowState) -> dict[str, Any]:
             )
         )
     return execute_tools(state, tool_inputs, approved=True)
+
+
+def business_scan_node(state: WorkflowState) -> dict[str, Any]:
+    if not state.options.approved_active:
+        return persist_skip(state, "business_scan", "active scan approval missing")
+    try:
+        profiles = load_auth_profiles(state.config.auth, state.config.project_root)
+    except ValueError as exc:
+        return persist_skip(state, "business_scan", str(exc))
+    if len(profiles) < 2:
+        return persist_skip(state, "business_scan", "at least two auth profiles are required")
+
+    auth_config = state.config.auth
+    mutation_config = auth_config.get("parameter_mutation", {})
+    if not isinstance(mutation_config, dict):
+        mutation_config = {}
+    context = ToolCallContext(
+        run_id=state.run_id,
+        run_dir=state.run_dir,
+        scope=state.scope,
+        approved=True,
+        auth_profiles=profiles,
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=state.store,
+        risk_policy=RiskPolicy(
+            allow_passive=True,
+            allow_active=True,
+            allow_intrusive=False,
+        ),
+    )
+    execution = executor.execute(
+        "business_logic",
+        {
+            "url": state.target,
+            "endpoints": fetch_endpoints(state.store, state.run_id),
+            "profile_names": sorted(profiles),
+            "allow_unsafe_methods": bool(auth_config.get("allow_unsafe_methods", False)),
+            "parameter_mutation": bool(mutation_config.get("enabled", True)),
+            "max_mutations_per_endpoint": int(
+                mutation_config.get("max_mutations_per_endpoint", 3)
+            ),
+            "max_endpoints": int(auth_config.get("max_replay_endpoints", 100)),
+        },
+        context,
+    )
+    return {
+        "tool": "business_logic",
+        "tool_run_id": execution.tool_run_id,
+        "status": execution.result.status.value,
+        "error_type": execution.result.error_type.value if execution.result.error_type else None,
+        "findings": len(execution.result.output.get("findings", [])),
+    }
 
 
 def verify_node(state: WorkflowState) -> dict[str, Any]:
@@ -280,6 +336,24 @@ def fetch_endpoint_urls(store: Any, run_id: str) -> list[str]:
             (run_id,),
         ).fetchall()
     return [str(row["url"]) for row in rows]
+
+
+def fetch_endpoints(store: Any, run_id: str) -> list[dict[str, Any]]:
+    with store.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT id, method, url
+            FROM endpoints
+            WHERE run_id = ?
+            ORDER BY id
+            LIMIT 500
+            """,
+            (run_id,),
+        ).fetchall()
+    return [
+        {"endpoint_id": int(row["id"]), "method": str(row["method"]), "url": str(row["url"])}
+        for row in rows
+    ]
 
 
 def fetch_all(store: Any, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:

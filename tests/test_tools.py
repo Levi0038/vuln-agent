@@ -31,6 +31,7 @@ def test_default_registry_lists_stage3_tools() -> None:
 
     assert registry.names() == [
         "active_scope_check",
+        "business_logic",
         "dns_probe",
         "echo_discovery",
         "failing_tool",

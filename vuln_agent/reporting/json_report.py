@@ -222,6 +222,14 @@ def suggest_remediation(finding: dict[str, Any]) -> str:
         return "Use an explicit trusted origin allowlist and avoid credentialed wildcard-style CORS."
     if "redirect" in title:
         return "Validate redirect targets against a server-side allowlist."
+    if "idor" in title or "horizontal authorization" in title:
+        return "Enforce object-level authorization on the server for every requested resource identifier."
+    if "vertical authorization" in title:
+        return "Require server-side role checks for privileged routes and avoid trusting client-side navigation controls."
+    if "unauthenticated api" in title:
+        return "Require authentication for the API route and return only minimal unauthenticated metadata."
+    if "mass assignment" in title:
+        return "Bind only explicit allowlisted fields and ignore or reject privilege-bearing client parameters."
     if "javascript" in title or evidence.get("patterns"):
         return "Remove secrets from client-side JavaScript and rotate exposed credentials."
     if "missing common security headers" in title:

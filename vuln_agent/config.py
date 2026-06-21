@@ -58,9 +58,30 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "excluded_tags": ["dos", "fuzz", "intrusive", "bruteforce"],
         },
     },
+    "auth": {
+        "profiles": {},
+        "login_script_timeout_seconds": 30,
+        "max_replay_endpoints": 100,
+        "allow_unsafe_methods": False,
+        "parameter_mutation": {
+            "enabled": True,
+            "max_mutations_per_endpoint": 3,
+        },
+    },
 }
 
-SENSITIVE_CONFIG_KEYS = {"api_key", "token", "secret", "password", "authorization"}
+SENSITIVE_CONFIG_KEYS = {
+    "api_key",
+    "authorization",
+    "cookie",
+    "cookies",
+    "header",
+    "headers",
+    "password",
+    "secret",
+    "session",
+    "token",
+}
 ENV_PLACEHOLDER_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -109,6 +130,10 @@ class AppConfig:
     @property
     def nuclei(self) -> dict[str, Any]:
         return dict(self.data.get("nuclei", DEFAULT_CONFIG["nuclei"]))
+
+    @property
+    def auth(self) -> dict[str, Any]:
+        return dict(self.data.get("auth", DEFAULT_CONFIG["auth"]))
 
     def sanitized_data(self) -> dict[str, Any]:
         return sanitize_config(self.data)

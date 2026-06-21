@@ -4,6 +4,7 @@ from typing import Any
 
 from vuln_agent.safety import RiskLevel
 from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolResult, ToolSpec
+from vuln_agent.tools.business_logic import BusinessLogicTool
 from vuln_agent.tools.crawl import KatanaTool, PlaywrightCrawlerTool, SiteCrawlTool, SwaggerProbeTool
 from vuln_agent.tools.external import NmapTool, ProjectDiscoveryHttpxTool
 from vuln_agent.tools.nuclei import NucleiTool
@@ -127,4 +128,5 @@ def default_registry() -> ToolRegistry:
     registry.register(NmapTool())
     registry.register(NucleiTool())
     registry.register(SafeScanTool())
+    registry.register(BusinessLogicTool())
     return registry

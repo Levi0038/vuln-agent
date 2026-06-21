@@ -52,6 +52,7 @@ class ToolCallContext:
     run_dir: Any
     scope: Scope
     approved: bool = False
+    auth_profiles: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

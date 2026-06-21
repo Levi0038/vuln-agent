@@ -59,3 +59,12 @@ nuclei:
       - fuzz
       - intrusive
       - bruteforce
+
+auth:
+  profiles: {}
+  login_script_timeout_seconds: 30
+  max_replay_endpoints: 100
+  allow_unsafe_methods: false
+  parameter_mutation:
+    enabled: true
+    max_mutations_per_endpoint: 3
