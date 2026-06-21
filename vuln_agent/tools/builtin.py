@@ -8,6 +8,7 @@ from vuln_agent.tools.business_logic import BusinessLogicTool
 from vuln_agent.tools.crawl import KatanaTool, PlaywrightCrawlerTool, SiteCrawlTool, SwaggerProbeTool
 from vuln_agent.tools.external import NmapTool, ProjectDiscoveryHttpxTool
 from vuln_agent.tools.nuclei import NucleiTool
+from vuln_agent.tools.plugins import load_plugin_tools
 from vuln_agent.tools.safe_scan import SafeScanTool
 from vuln_agent.tools.registry import ToolRegistry
 from vuln_agent.tools.recon import (
@@ -129,4 +130,5 @@ def default_registry() -> ToolRegistry:
     registry.register(NucleiTool())
     registry.register(SafeScanTool())
     registry.register(BusinessLogicTool())
+    load_plugin_tools(registry)
     return registry

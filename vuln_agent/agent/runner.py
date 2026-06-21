@@ -7,6 +7,7 @@ from typing import Any
 from vuln_agent.agent.planner import AgentAction, ConversationPlanner
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
+from vuln_agent.analysis.traffic_import import load_traffic_requests, persist_imported_requests
 from vuln_agent.config import AppConfig
 from vuln_agent.graph import WorkflowOptions, run_workflow
 from vuln_agent.memory import MemoryStore
@@ -52,6 +53,7 @@ def run_agent_conversation(
         "available_tools": [
             "init_run",
             "import_openapi",
+            "import_traffic",
             "run_workflow",
             "generate_report",
             "compare_history",
@@ -84,6 +86,9 @@ def run_agent_conversation(
         elif action.action == "import_openapi":
             last_run_id = require_run_id(state, last_run_id)
             execute_openapi_import(action, config, last_run_id, notes)
+        elif action.action == "import_traffic":
+            last_run_id = require_run_id(state, last_run_id)
+            execute_traffic_import(action, config, last_run_id, notes)
         elif action.action == "run_workflow":
             last_run_id = require_run_id(state, last_run_id)
             execute_workflow_action(action, config, last_run_id, notes)
@@ -152,6 +157,27 @@ def execute_openapi_import(
     store = MemoryStore(Path(str(metadata["db_path"])))
     imported = import_openapi_for_run(store, run_id, source, str(metadata["target"]))
     notes.append(f"OpenAPI imported: {imported['endpoints']} endpoints, {imported['parameters']} parameters")
+
+
+def execute_traffic_import(
+    action: AgentAction,
+    config: AppConfig,
+    run_id: str,
+    notes: list[str],
+) -> None:
+    source = clean_parameter(action.parameters.get("traffic_source"))
+    if not source:
+        notes.append("LLM chose import_traffic but did not provide traffic_source.")
+        return
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    requests = load_traffic_requests(Path(source))
+    imported = persist_imported_requests(store, run_id, requests)
+    notes.append(
+        "Traffic imported: "
+        f"{imported['requests']} requests, {imported['endpoints']} endpoints, "
+        f"{imported['parameters']} parameters"
+    )
 
 
 def execute_workflow_action(

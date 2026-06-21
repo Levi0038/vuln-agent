@@ -29,6 +29,7 @@ SYSTEM_PROMPT = """你是 vuln-agent 的任务规划器，只输出 JSON。
   "business_scan": true/false,
   "generate_report": true/false,
   "openapi_source": "OpenAPI 文档路径或 URL 或 null",
+  "traffic_source": "Burp XML/HAR/原始 HTTP 请求文件路径或 null",
   "compare_history": true/false,
   "allow_unsafe_methods": false,
   "needs_clarification": true/false,
@@ -49,6 +50,7 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
 - ask_user：缺少目标、授权、关键凭据或需要用户确认时使用。
 - init_run：创建一次扫描 run。必须已经确认授权。
 - import_openapi：导入 OpenAPI/Swagger 文档。
+- import_traffic：导入 Burp XML、HAR 或原始 HTTP 请求，用于后续请求重放和业务漏洞检测；当用户提到 Burp、HAR、抓包、请求文件、重放请求时优先使用。
 - run_workflow：运行 LangGraph 工作流，内部会调用 recon/crawl/surface/safe_scan/business_scan/nuclei 等工具。
 - generate_report：根据 run.db 生成 Markdown/JSON 报告。
 - compare_history：与历史同目标扫描做 finding 对比。
@@ -63,7 +65,7 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
 
 输出 JSON：
 {
-  "action": "ask_user|init_run|import_openapi|run_workflow|generate_report|compare_history|finish",
+  "action": "ask_user|init_run|import_openapi|import_traffic|run_workflow|generate_report|compare_history|finish",
   "parameters": {
     "target": "URL/domain/IP 或 null",
     "authorization_ack": true/false,
@@ -71,6 +73,7 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
     "external_tools": true/false,
     "nuclei": true/false,
     "openapi_source": "路径/URL 或 null",
+    "traffic_source": "Burp XML/HAR/原始 HTTP 请求文件路径或 null",
     "generate_report": true/false,
     "compare_history": true/false,
     "allow_unsafe_methods": false,
@@ -91,6 +94,7 @@ class AgentIntent:
     business_scan: bool = True
     generate_report: bool = True
     openapi_source: str | None = None
+    traffic_source: str | None = None
     compare_history: bool = True
     allow_unsafe_methods: bool = False
     needs_clarification: bool = False
@@ -111,6 +115,7 @@ class AgentIntent:
             business_scan=bool(data.get("business_scan", True)),
             generate_report=bool(data.get("generate_report", True)),
             openapi_source=clean_optional_string(data.get("openapi_source")),
+            traffic_source=clean_optional_string(data.get("traffic_source")),
             compare_history=bool(data.get("compare_history", True)),
             allow_unsafe_methods=bool(data.get("allow_unsafe_methods", False)),
             needs_clarification=bool(data.get("needs_clarification", False)),
@@ -132,6 +137,7 @@ class AgentAction:
             "ask_user",
             "init_run",
             "import_openapi",
+            "import_traffic",
             "run_workflow",
             "generate_report",
             "compare_history",

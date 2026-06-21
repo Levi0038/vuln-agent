@@ -115,10 +115,12 @@ runs/<run_id>/
 - 外部工具适配：ProjectDiscovery httpx、katana、nuclei、nmap。
 - 页面爬取、JS API 提取、Swagger/OpenAPI 探测。
 - OpenAPI/Swagger 文档导入。
+- Burp XML、HAR、原始 HTTP 请求导入，并保存为可重放请求模板。
 - 攻击面建模。
 - 低风险漏洞检测：暴露文件、Swagger 暴露、目录遍历索引、debug 页面、CORS、open redirect、JS 敏感信息等。
 - nuclei 自动指纹选模板。
-- 登录态业务检测：Cookie/Header、登录脚本、双账号差异比较、IDOR、水平/垂直越权、未授权 API、Mass Assignment、敏感信息泄露。
+- 登录态业务检测：Cookie/Header、登录脚本、双账号差异比较、请求重放、token 自动替换、IDOR、水平/垂直越权、未授权 API、Mass Assignment、敏感信息泄露。
+- 插件化工具系统：通过 Python 插件扩展工具注册表，并继续走统一的安全门控、调用和落库链路。
 - finding 去重、验证和人工反馈。
 - 历史扫描对比。
 - Markdown / JSON 报告。
@@ -177,6 +179,24 @@ auth:
 }
 ```
 
+## Burp / HAR 请求导入
+
+当你已经有 Burp 抓包、HAR 文件或单个原始 HTTP 请求时，可以导入到当前 run：
+
+```bash
+python -m vuln_agent traffic-import <run_id> ./burp.xml
+python -m vuln_agent traffic-import <run_id> ./traffic.har
+python -m vuln_agent traffic-import <run_id> ./request.http
+```
+
+导入后会落库：
+
+- endpoint：方法、URL、来源。
+- parameter：query/body 参数及类型推断。
+- observation：完整请求模板，包括 headers 和 body。
+
+后续 `business-scan` / LangGraph 工作流会优先使用这些请求模板重放。业务检测会从前序响应中提取 `csrf`、`xsrf`、`token`、`nonce`、`authenticity_token` 等值，并在后续请求的 query、body、JSON 和 header 中自动替换旧 token。
+
 ## 高级命令
 
 下面这些命令主要是 agent 内部工具层，也可用于调试：
@@ -193,6 +213,7 @@ python -m vuln_agent safe-scan <run_id> --approved
 python -m vuln_agent nuclei-scan <run_id> --approved
 python -m vuln_agent business-scan <run_id> --approved
 python -m vuln_agent openapi-import <run_id> ./openapi.yaml
+python -m vuln_agent traffic-import <run_id> ./burp.xml
 python -m vuln_agent report <run_id>
 python -m vuln_agent compare <run_id> --baseline-run-id <old_run_id>
 python -m vuln_agent finding-feedback <run_id> <finding_id> false_positive --note "人工复核误报"
@@ -210,8 +231,49 @@ python -m vuln_agent tools
 
 没有安装时，agent 会记录失败和限制，并继续生成报告。
 
+## 插件化工具
+
+插件是普通 Python 文件，可以暴露 `register_tools(registry)` 或 `get_tools()`：
+
+```python
+from vuln_agent.safety import RiskLevel
+from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolResult, ToolSpec
+
+
+class DemoTool(BaseTool):
+    spec = ToolSpec(
+        name="demo_tool",
+        description="Demo plugin tool.",
+        risk_level=RiskLevel.PASSIVE,
+        timeout_seconds=5,
+    )
+
+    def run(self, tool_input: dict, context: ToolCallContext) -> ToolResult:
+        return ToolResult.ok(output={"observations": [{"type": "demo", "value": {"ok": True}, "confidence": 1.0}]})
+
+
+def register_tools(registry):
+    registry.register(DemoTool())
+```
+
+设置插件目录：
+
+```bash
+set VULN_AGENT_PLUGIN_PATH=plugins
+python vuln-agent.py tools
+```
+
+插件工具会和内置工具一样经过风险策略、授权检查、错误隔离和结构化落库。插件加载失败不会中断内置工具，`tools` 命令会显示插件加载错误。
+
 ## 测试
 
 ```bash
 python -m pytest -q
 ```
+
+新增靶场回归测试覆盖：
+
+- Burp/HAR/原始请求导入。
+- 请求模板重放与 token 自动替换。
+- IDOR 与 Mass Assignment 检测。
+- 插件工具注册、列出、调用和落库。

@@ -5,6 +5,7 @@ from typing import Any
 
 from vuln_agent.analysis.attack_surface import build_attack_surface, persist_attack_surface
 from vuln_agent.analysis.template_selector import select_nuclei_templates
+from vuln_agent.analysis.traffic_import import enrich_endpoints_with_imported_requests
 from vuln_agent.auth import load_auth_profiles
 from vuln_agent.graph.states import WorkflowNode, WorkflowState
 from vuln_agent.safety import RiskPolicy
@@ -350,10 +351,11 @@ def fetch_endpoints(store: Any, run_id: str) -> list[dict[str, Any]]:
             """,
             (run_id,),
         ).fetchall()
-    return [
+    endpoints = [
         {"endpoint_id": int(row["id"]), "method": str(row["method"]), "url": str(row["url"])}
         for row in rows
     ]
+    return enrich_endpoints_with_imported_requests(store, run_id, endpoints)
 
 
 def fetch_all(store: Any, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:

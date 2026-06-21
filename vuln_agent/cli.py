@@ -20,6 +20,11 @@ from vuln_agent.analysis.attack_surface import build_attack_surface, compact_sur
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
 from vuln_agent.analysis.template_selector import select_nuclei_templates
+from vuln_agent.analysis.traffic_import import (
+    enrich_endpoints_with_imported_requests,
+    load_traffic_requests,
+    persist_imported_requests,
+)
 from vuln_agent.auth import AuthProfile, load_auth_profiles
 from vuln_agent.config import load_config
 from vuln_agent.graph import WorkflowOptions, run_workflow
@@ -448,6 +453,12 @@ def tools() -> None:
             spec.description,
         )
     console.print(table)
+    if registry.plugin_errors:
+        error_table = Table(title="Plugin Load Errors")
+        error_table.add_column("Error")
+        for error in registry.plugin_errors:
+            error_table.add_row(error)
+        console.print(error_table)
 
 
 @app.command("tool-run")
@@ -730,6 +741,40 @@ def openapi_import(
     table.add_row("source", source)
     table.add_row("endpoints", str(endpoint_count))
     table.add_row("parameters", str(parameter_count))
+    console.print(table)
+
+
+@app.command("traffic-import")
+def traffic_import(
+    run_id: Annotated[str, typer.Argument(help="Run id to import Burp/HAR/raw HTTP requests into.")],
+    source: Annotated[Path, typer.Argument(help="Burp XML, HAR, JSON/YAML, .http, .req, or .txt file.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+) -> None:
+    """Import captured HTTP traffic as replayable endpoint templates."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+        requests = load_traffic_requests(source)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    summary = persist_imported_requests(store, run_id, requests)
+
+    table = Table(title="Traffic Import")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("run_id", run_id)
+    table.add_row("source", str(source))
+    table.add_row("requests", str(summary["requests"]))
+    table.add_row("endpoints", str(summary["endpoints"]))
+    table.add_row("parameters", str(summary["parameters"]))
     console.print(table)
 
 
@@ -1129,10 +1174,11 @@ def fetch_endpoints(store: MemoryStore, run_id: str) -> list[dict[str, object]]:
             """,
             (run_id,),
         ).fetchall()
-    return [
+    endpoints = [
         {"endpoint_id": int(row["id"]), "method": str(row["method"]), "url": str(row["url"])}
         for row in rows
     ]
+    return enrich_endpoints_with_imported_requests(store, run_id, endpoints)
 
 
 def execute_business_scan(

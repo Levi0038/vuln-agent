@@ -8,6 +8,7 @@ from vuln_agent.tools.base import Tool
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        self.plugin_errors: list[str] = []
 
     def register(self, tool: Tool) -> None:
         name = tool.spec.name
