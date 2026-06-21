@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vuln_agent.analysis.confidence import merge_confidence, merge_severity, stronger_state
 from vuln_agent.memory.schema import SCHEMA_SQL, SCHEMA_VERSION
 
 if TYPE_CHECKING:
@@ -357,15 +358,65 @@ class MemoryStore:
         url: str | None = None,
         endpoint_id: int | None = None,
         tool_run_id: int | None = None,
+        dedup_key: str | None = None,
+        evidence_hash: str | None = None,
+        verification_note: str | None = None,
+        verified: bool = False,
     ) -> int:
         with self.connect() as connection:
+            existing = find_existing_finding(connection, run_id, dedup_key, evidence_hash)
+            verified_at = "CURRENT_TIMESTAMP" if verified else "NULL"
+            if existing is not None:
+                merged_evidence = merge_json_dicts(load_json(existing["evidence_json"]), evidence)
+                merged_status = stronger_state(existing["status"], status)
+                merged_confidence = merge_confidence(existing["confidence"], confidence)
+                merged_severity = merge_severity(existing["severity"], severity)
+                cursor = connection.execute(
+                    f"""
+                    UPDATE findings
+                    SET endpoint_id = COALESCE(?, endpoint_id),
+                        tool_run_id = COALESCE(?, tool_run_id),
+                        title = ?,
+                        severity = ?,
+                        confidence = ?,
+                        url = COALESCE(?, url),
+                        evidence_json = ?,
+                        status = ?,
+                        dedup_key = COALESCE(?, dedup_key),
+                        evidence_hash = COALESCE(?, evidence_hash),
+                        verified_at = CASE WHEN ? THEN {verified_at} ELSE verified_at END,
+                        verification_note = COALESCE(?, verification_note)
+                    WHERE id = ?
+                    """,
+                    (
+                        endpoint_id,
+                        tool_run_id,
+                        title,
+                        merged_severity,
+                        merged_confidence,
+                        url,
+                        dump_json(merged_evidence),
+                        merged_status,
+                        dedup_key,
+                        evidence_hash,
+                        1 if verified else 0,
+                        verification_note,
+                        existing["id"],
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    raise ValueError(f"Finding not found: {existing['id']}")
+                connection.commit()
+                return int(existing["id"])
+
             cursor = connection.execute(
-                """
+                f"""
                 INSERT INTO findings(
                     run_id, endpoint_id, tool_run_id, title, severity, confidence,
-                    url, evidence_json, status
+                    url, evidence_json, status, dedup_key, evidence_hash,
+                    verified_at, verification_note
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {verified_at}, ?)
                 """,
                 (
                     run_id,
@@ -377,6 +428,9 @@ class MemoryStore:
                     url,
                     dump_json(evidence),
                     status,
+                    dedup_key,
+                    evidence_hash,
+                    verification_note,
                 ),
             )
             connection.commit()
@@ -430,6 +484,10 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
         {
             "endpoint_id": "INTEGER",
             "tool_run_id": "INTEGER",
+            "dedup_key": "TEXT",
+            "evidence_hash": "TEXT",
+            "verified_at": "TEXT",
+            "verification_note": "TEXT",
         },
     )
     add_columns(
@@ -440,6 +498,15 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
             "tool_run_id": "INTEGER",
             "finding_id": "INTEGER",
         },
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_findings_run_dedup ON findings(run_id, dedup_key)"
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_findings_run_evidence_hash
+        ON findings(run_id, evidence_hash)
+        """
     )
 
 
@@ -455,6 +522,66 @@ def add_columns(
     for column_name, column_type in columns.items():
         if column_name not in existing_columns:
             connection.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+
+
+def find_existing_finding(
+    connection: sqlite3.Connection,
+    run_id: str,
+    dedup_key: str | None,
+    evidence_hash: str | None,
+) -> sqlite3.Row | None:
+    if not dedup_key and not evidence_hash:
+        return None
+    conditions = []
+    params: list[Any] = [run_id]
+    if dedup_key:
+        conditions.append("dedup_key = ?")
+        params.append(dedup_key)
+    if evidence_hash:
+        conditions.append("evidence_hash = ?")
+        params.append(evidence_hash)
+    query = f"""
+        SELECT id, title, severity, confidence, status, evidence_json
+        FROM findings
+        WHERE run_id = ? AND ({' OR '.join(conditions)})
+        ORDER BY id
+        LIMIT 1
+    """
+    return connection.execute(query, tuple(params)).fetchone()
+
+
+def load_json(value: Any) -> dict[str, Any]:
+    if not isinstance(value, str):
+        return {}
+    try:
+        loaded = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def merge_json_dicts(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(left)
+    for key, value in right.items():
+        if key not in merged:
+            merged[key] = value
+            continue
+        existing = merged[key]
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = merge_json_dicts(existing, value)
+        elif isinstance(existing, list) and isinstance(value, list):
+            merged[key] = merge_json_lists(existing, value)
+        elif existing != value:
+            merged[key] = value
+    return merged
+
+
+def merge_json_lists(left: list[Any], right: list[Any]) -> list[Any]:
+    merged = list(left)
+    for item in right:
+        if item not in merged:
+            merged.append(item)
+    return merged
 
 
 def record_to_metadata(record: "RunRecord") -> dict[str, Any]:

@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from vuln_agent.analysis.confidence import confidence_from_status
+from vuln_agent.analysis.finding import apply_verification, normalize_finding
+from vuln_agent.analysis.verifier import verify_finding
 from vuln_agent.memory import MemoryStore
 from vuln_agent.safety import RiskPolicy, Scope, classify_discovered_url
 from vuln_agent.safety.scope import AssetScopeStatus
@@ -219,8 +222,15 @@ class ToolExecutor:
                 )
         for finding in result.output.get("findings", []):
             if isinstance(finding, dict):
+                normalized = normalize_finding(finding)
+                verification = verify_finding(normalized.as_dict())
+                final_finding = apply_verification(
+                    normalized,
+                    verification.status,
+                    verification.note,
+                )
                 endpoint_id = finding.get("endpoint_id")
-                if endpoint_id is None and finding.get("url"):
+                if endpoint_id is None and final_finding.url:
                     endpoint_row = self.store.fetch_one(
                         """
                         SELECT id
@@ -229,20 +239,24 @@ class ToolExecutor:
                         ORDER BY id DESC
                         LIMIT 1
                         """,
-                        (context.run_id, str(finding["url"])),
+                        (context.run_id, final_finding.url),
                     )
                     if endpoint_row:
                         endpoint_id = int(endpoint_row["id"])
                 self.store.insert_finding(
                     run_id=context.run_id,
-                    title=str(finding["title"]),
-                    severity=str(finding.get("severity", "info")),
-                    confidence=str(finding.get("confidence", "informational")),
-                    evidence=dict(finding.get("evidence", {})),
-                    status=str(finding.get("status", "informational")),
-                    url=finding.get("url"),
+                    title=final_finding.title,
+                    severity=final_finding.severity,
+                    confidence=confidence_from_status(final_finding.status),
+                    evidence=final_finding.evidence,
+                    status=final_finding.status,
+                    url=final_finding.url,
                     endpoint_id=int(endpoint_id) if endpoint_id is not None else None,
                     tool_run_id=tool_run_id,
+                    dedup_key=final_finding.dedup_key,
+                    evidence_hash=final_finding.evidence_hash,
+                    verification_note=verification.note,
+                    verified=verification.status is not None,
                 )
 
     def _insert_asset(

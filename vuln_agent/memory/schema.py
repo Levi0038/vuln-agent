@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -118,11 +118,18 @@ CREATE TABLE IF NOT EXISTS findings (
     url TEXT,
     evidence_json TEXT NOT NULL,
     status TEXT NOT NULL,
+    dedup_key TEXT,
+    evidence_hash TEXT,
+    verified_at TEXT,
+    verification_note TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
     FOREIGN KEY (endpoint_id) REFERENCES endpoints(id) ON DELETE SET NULL,
     FOREIGN KEY (tool_run_id) REFERENCES tool_runs(id) ON DELETE SET NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_findings_run_dedup ON findings(run_id, dedup_key);
+CREATE INDEX IF NOT EXISTS idx_findings_run_evidence_hash ON findings(run_id, evidence_hash);
 
 CREATE TABLE IF NOT EXISTS artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
