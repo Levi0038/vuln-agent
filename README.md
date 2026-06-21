@@ -2,7 +2,7 @@
 
 `vuln-agent` 是一个面向授权安全测试的命令行漏洞挖掘 agent。
 
-第一版的核心入口是对话式命令：用户只需要用自然语言告诉 agent 目标资产和授权情况，agent 会用 LLM 理解任务，再调用内部工具链完成信息收集、攻击面建模、低风险漏洞检测、nuclei、业务漏洞检测、历史对比和报告生成。
+第一版的核心入口是对话式命令：用户只需要用自然语言告诉 agent 目标资产和授权情况，agent 会用 LLM 理解任务，再通过多步 action loop 自主决定下一步工具调用。每一步都会把当前 run 记忆、工具结果、失败信息和 finding 摘要反馈给 LLM，由 LLM 继续规划，Python 执行器只负责安全约束、工具调用、落库和报告生成。
 
 ## 快速开始
 
@@ -85,6 +85,7 @@ runs/<run_id>/
 第一版已经包含以下能力：
 
 - LLM 驱动的自然语言任务理解。
+- LLM 多步推理 action loop：`init_run`、`import_openapi`、`run_workflow`、`generate_report`、`compare_history`、`finish` 等动作由 LLM 根据记忆状态选择。
 - 授权确认门控。
 - 目标 URL / 域名 / IP 归一化。
 - SQLite 记忆库。

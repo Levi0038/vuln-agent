@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from vuln_agent.agent.planner import AgentIntent
+from vuln_agent.agent.planner import AgentAction, ConversationPlanner
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
 from vuln_agent.config import AppConfig
@@ -29,15 +29,104 @@ class AgentRunResult:
     notes: list[str] = field(default_factory=list)
 
 
-def run_agent_intent(intent: AgentIntent, config: AppConfig) -> AgentRunResult:
-    if intent.needs_clarification:
-        raise ValueError(intent.clarification_question or "任务信息不足。")
-    if not intent.target:
-        raise ValueError("任务中没有可测试目标。")
-    if not intent.authorization_ack:
-        raise ValueError("未确认授权，拒绝启动扫描。")
+@dataclass(frozen=True)
+class AgentConversationResult:
+    run_result: AgentRunResult | None = None
+    needs_input: bool = False
+    user_message: str | None = None
+    action_trace: list[dict[str, Any]] = field(default_factory=list)
 
-    scope = build_scope(intent.target, config.safety)
+
+def run_agent_conversation(
+    planner: ConversationPlanner,
+    user_message: str,
+    config: AppConfig,
+    max_steps: int = 8,
+) -> AgentConversationResult:
+    state: dict[str, Any] = {
+        "run_id": None,
+        "target": None,
+        "memory": {},
+        "completed_actions": [],
+        "last_result": None,
+        "available_tools": [
+            "init_run",
+            "import_openapi",
+            "run_workflow",
+            "generate_report",
+            "compare_history",
+            "finish",
+        ],
+    }
+    notes: list[str] = []
+    action_trace: list[dict[str, Any]] = []
+    last_run_id: str | None = None
+
+    for _ in range(max_steps):
+        action = planner.next_action(user_message, state)
+        trace_item = {
+            "action": action.action,
+            "parameters": redact_action_parameters(action.parameters),
+            "reasoning": action.reasoning,
+        }
+        action_trace.append(trace_item)
+        state["completed_actions"] = [*state["completed_actions"], trace_item]
+
+        if action.action == "ask_user":
+            return AgentConversationResult(
+                needs_input=True,
+                user_message=str(action.parameters.get("message") or "请补充目标和授权信息。"),
+                action_trace=action_trace,
+            )
+
+        if action.action == "init_run":
+            last_run_id = execute_init_run(action, config, notes)
+        elif action.action == "import_openapi":
+            last_run_id = require_run_id(state, last_run_id)
+            execute_openapi_import(action, config, last_run_id, notes)
+        elif action.action == "run_workflow":
+            last_run_id = require_run_id(state, last_run_id)
+            execute_workflow_action(action, config, last_run_id, notes)
+        elif action.action == "generate_report":
+            last_run_id = require_run_id(state, last_run_id)
+            generate_report_for_run(config, last_run_id)
+        elif action.action == "compare_history":
+            last_run_id = require_run_id(state, last_run_id)
+            execute_history_compare(config, last_run_id, notes)
+        elif action.action == "finish":
+            if last_run_id is None:
+                return AgentConversationResult(
+                    needs_input=True,
+                    user_message=str(action.parameters.get("message") or "还没有可汇总的扫描任务。"),
+                    action_trace=action_trace,
+                )
+            return AgentConversationResult(
+                run_result=build_agent_result(config, last_run_id, notes),
+                action_trace=action_trace,
+            )
+
+        if last_run_id is not None:
+            state.update(build_agent_state(config, last_run_id))
+
+    if last_run_id is None:
+        return AgentConversationResult(
+            needs_input=True,
+            user_message="LLM 没有在步数限制内创建扫描任务，请重新说明目标和授权情况。",
+            action_trace=action_trace,
+        )
+    return AgentConversationResult(
+        run_result=build_agent_result(config, last_run_id, notes),
+        action_trace=action_trace,
+    )
+
+
+def execute_init_run(action: AgentAction, config: AppConfig, notes: list[str]) -> str:
+    target = clean_parameter(action.parameters.get("target"))
+    if not target:
+        raise ValueError("LLM 未提供可测试目标。")
+    if not bool(action.parameters.get("authorization_ack", False)):
+        raise ValueError("LLM 未确认授权，拒绝创建扫描任务。")
+    scope = build_scope(target, config.safety)
     record = create_run(
         target=scope.target.normalized,
         config=config,
@@ -45,23 +134,43 @@ def run_agent_intent(intent: AgentIntent, config: AppConfig) -> AgentRunResult:
         risk_policy=RiskPolicy.from_config(config.safety).to_dict(),
         rate_limit=RateLimit.from_config(config.safety).to_dict(),
     )
-    store = MemoryStore(record.db_path)
-    notes: list[str] = []
+    notes.append(f"LLM action init_run created {record.run_id}")
+    return record.run_id
 
-    if intent.openapi_source:
-        imported = import_openapi_for_run(store, record.run_id, intent.openapi_source, scope.target.normalized)
-        notes.append(f"OpenAPI imported: {imported['endpoints']} endpoints, {imported['parameters']} parameters")
 
-    approved_active = intent.scan_profile in {"standard", "full"}
-    external_tools = intent.external_tools or intent.scan_profile == "full"
-    nuclei = intent.nuclei or intent.scan_profile == "full"
-    if intent.allow_unsafe_methods:
-        notes.append("Unsafe methods were requested but are not enabled by the v0.1 agent runner.")
+def execute_openapi_import(
+    action: AgentAction,
+    config: AppConfig,
+    run_id: str,
+    notes: list[str],
+) -> None:
+    source = clean_parameter(action.parameters.get("openapi_source"))
+    if not source:
+        notes.append("LLM chose import_openapi but did not provide openapi_source.")
+        return
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    imported = import_openapi_for_run(store, run_id, source, str(metadata["target"]))
+    notes.append(f"OpenAPI imported: {imported['endpoints']} endpoints, {imported['parameters']} parameters")
 
+
+def execute_workflow_action(
+    action: AgentAction,
+    config: AppConfig,
+    run_id: str,
+    notes: list[str],
+) -> None:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    scope = build_scope(str(metadata["target"]), config.safety)
+    scan_profile = str(action.parameters.get("scan_profile") or "standard").lower()
+    external_tools = bool(action.parameters.get("external_tools", False)) or scan_profile == "full"
+    nuclei = bool(action.parameters.get("nuclei", False)) or scan_profile == "full"
+    approved_active = scan_profile in {"standard", "full"}
     state = run_workflow(
-        run_id=record.run_id,
-        target=record.target,
-        run_dir=record.run_dir,
+        run_id=run_id,
+        target=str(metadata["target"]),
+        run_dir=Path(str(metadata["run_dir"])),
         store=store,
         config=config,
         scope=scope,
@@ -70,46 +179,144 @@ def run_agent_intent(intent: AgentIntent, config: AppConfig) -> AgentRunResult:
             external_tools=external_tools,
             run_nuclei=nuclei,
         ),
-        resume=False,
+        resume=True,
     )
     if state.error:
         notes.append(f"Workflow entered error recovery: {state.error.get('message')}")
 
-    history_summary = None
-    metadata = load_run(record.run_id, config)
-    if intent.compare_history:
-        baseline = find_latest_baseline_run(config.runs_dir, record.run_id, record.target)
-        if baseline is not None:
-            history = compare_runs(store, record.run_id, baseline)
-            store.insert_observation(
-                run_id=record.run_id,
-                source_tool="agent",
-                observation_type="history_compare",
-                value=history,
-                confidence=1.0,
-            )
-            history_summary = history["summary"]
 
-    report_markdown = None
-    report_json = None
-    report_data = build_report_data(store, record.run_id, metadata)
-    if intent.generate_report:
-        report_markdown = write_markdown_report(report_data, record.run_dir / "report.md")
-        report_json = write_json_report(report_data, record.run_dir / "report.json")
+def execute_history_compare(config: AppConfig, run_id: str, notes: list[str]) -> None:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    baseline = find_latest_baseline_run(config.runs_dir, run_id, str(metadata.get("target")))
+    if baseline is None:
+        notes.append("No historical baseline run was available.")
+        return
+    history = compare_runs(store, run_id, baseline)
+    store.insert_observation(
+        run_id=run_id,
+        source_tool="agent",
+        observation_type="history_compare",
+        value=history,
+        confidence=1.0,
+    )
+    notes.append(f"History compare: {history['summary']}")
 
-    run = store.get_run(record.run_id) or {}
+
+def generate_report_for_run(config: AppConfig, run_id: str) -> tuple[Path, Path]:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    report_data = build_report_data(store, run_id, metadata)
+    run_dir = Path(str(metadata["run_dir"]))
+    return (
+        write_markdown_report(report_data, run_dir / "report.md"),
+        write_json_report(report_data, run_dir / "report.json"),
+    )
+
+
+def build_agent_state(config: AppConfig, run_id: str) -> dict[str, Any]:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    return {
+        "run_id": run_id,
+        "target": metadata.get("target"),
+        "memory": summarize_run_memory(store, run_id),
+        "last_result": "action completed",
+    }
+
+
+def summarize_run_memory(store: MemoryStore, run_id: str) -> dict[str, Any]:
+    counts = {}
+    for table in ("assets", "endpoints", "findings", "tool_runs", "observations"):
+        row = store.fetch_one(f"SELECT COUNT(*) AS count FROM {table} WHERE run_id = ?", (run_id,))
+        counts[table] = int(row["count"] if row else 0)
+    parameter_count = store.fetch_one(
+        """
+        SELECT COUNT(*) AS count
+        FROM parameters p
+        JOIN endpoints e ON e.id = p.endpoint_id
+        WHERE e.run_id = ?
+        """,
+        (run_id,),
+    )
+    counts["parameters"] = int(parameter_count["count"] if parameter_count else 0)
+    failed_tools = store.fetch_one(
+        """
+        SELECT COUNT(*) AS count
+        FROM tool_runs
+        WHERE run_id = ? AND status != 'ok'
+        """,
+        (run_id,),
+    )
+    severity_rows = fetch_all(
+        store,
+        """
+        SELECT severity, status, COUNT(*) AS count
+        FROM findings
+        WHERE run_id = ?
+        GROUP BY severity, status
+        ORDER BY severity, status
+        """,
+        (run_id,),
+    )
+    latest_step = store.latest_workflow_step(run_id)
+    return {
+        "counts": counts,
+        "failed_tools": int(failed_tools["count"] if failed_tools else 0),
+        "finding_groups": severity_rows,
+        "latest_workflow_step": latest_step,
+    }
+
+
+def build_agent_result(config: AppConfig, run_id: str, notes: list[str]) -> AgentRunResult:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    report_markdown = Path(str(metadata["run_dir"])) / "report.md"
+    report_json = Path(str(metadata["run_dir"])) / "report.json"
+    if not report_markdown.exists() or not report_json.exists():
+        report_markdown, report_json = generate_report_for_run(config, run_id)
+    report_data = build_report_data(store, run_id, metadata)
+    run = store.get_run(run_id) or {}
     return AgentRunResult(
-        run_id=record.run_id,
-        target=record.target,
-        status=str(run.get("status") or "unknown"),
-        run_dir=record.run_dir,
+        run_id=run_id,
+        target=str(metadata["target"]),
+        status=str(run.get("status") or metadata.get("status") or "unknown"),
+        run_dir=Path(str(metadata["run_dir"])),
         report_markdown=report_markdown,
         report_json=report_json,
         findings=int(report_data["findings"]["total"]),
         tool_failures=len(report_data["failures_and_limitations"]["failed_tools"]),
-        history_summary=history_summary,
         notes=notes,
     )
+
+
+def require_run_id(state: dict[str, Any], last_run_id: str | None) -> str:
+    run_id = last_run_id or state.get("run_id")
+    if not run_id:
+        raise ValueError("LLM 在创建 run 之前调用了后续动作。")
+    return str(run_id)
+
+
+def clean_parameter(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in {"null", "none", "-"}:
+        return None
+    return text
+
+
+def redact_action_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
+    redacted = dict(parameters)
+    for key in list(redacted):
+        if any(token in key.lower() for token in ("cookie", "token", "secret", "password", "key")):
+            redacted[key] = "<redacted>"
+    return redacted
+
+
+def fetch_all(store: MemoryStore, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    with store.connect() as connection:
+        return [dict(row) for row in connection.execute(query, params).fetchall()]
 
 
 def import_openapi_for_run(

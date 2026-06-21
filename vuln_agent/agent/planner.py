@@ -42,6 +42,44 @@ SYSTEM_PROMPT = """你是 vuln-agent 的任务规划器，只输出 JSON。
 - full：在 standard 基础上启用外部工具和 nuclei，仍然不启用破坏性方法。
 """
 
+ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JSON。
+你不是客服问答，也不是关键词路由器。你必须基于用户目标、当前记忆状态、工具结果和失败信息，自主规划下一步工具动作。
+
+你可以选择的动作：
+- ask_user：缺少目标、授权、关键凭据或需要用户确认时使用。
+- init_run：创建一次扫描 run。必须已经确认授权。
+- import_openapi：导入 OpenAPI/Swagger 文档。
+- run_workflow：运行 LangGraph 工作流，内部会调用 recon/crawl/surface/safe_scan/business_scan/nuclei 等工具。
+- generate_report：根据 run.db 生成 Markdown/JSON 报告。
+- compare_history：与历史同目标扫描做 finding 对比。
+- finish：结束本轮任务，解释结果。
+
+安全规则：
+- 没有明确授权表达，不能 init_run，必须 ask_user。
+- 不要打开破坏性测试。allow_unsafe_methods 必须保持 false。
+- 你可以启用 external_tools 或 nuclei，但只在用户说“完整、深入、外部工具、nuclei”等意图时启用。
+- 如果已有 run_id 和足够结果，优先 generate_report 或 finish，而不是重复扫描。
+- 如果工具失败，要根据记忆决定是否继续、降级或在报告中说明限制。
+
+输出 JSON：
+{
+  "action": "ask_user|init_run|import_openapi|run_workflow|generate_report|compare_history|finish",
+  "parameters": {
+    "target": "URL/domain/IP 或 null",
+    "authorization_ack": true/false,
+    "scan_profile": "passive|standard|full",
+    "external_tools": true/false,
+    "nuclei": true/false,
+    "openapi_source": "路径/URL 或 null",
+    "generate_report": true/false,
+    "compare_history": true/false,
+    "allow_unsafe_methods": false,
+    "message": "对用户说的话"
+  },
+  "reasoning": "简短说明为什么下一步要这样做"
+}
+"""
+
 
 @dataclass(frozen=True)
 class AgentIntent:
@@ -81,26 +119,84 @@ class AgentIntent:
         )
 
 
+@dataclass(frozen=True)
+class AgentAction:
+    action: str
+    parameters: dict[str, Any]
+    reasoning: str = ""
+
+    @classmethod
+    def from_mapping(cls, data: dict[str, Any]) -> "AgentAction":
+        action = str(data.get("action") or "ask_user").strip().lower()
+        if action not in {
+            "ask_user",
+            "init_run",
+            "import_openapi",
+            "run_workflow",
+            "generate_report",
+            "compare_history",
+            "finish",
+        }:
+            action = "ask_user"
+        parameters = data.get("parameters")
+        if not isinstance(parameters, dict):
+            parameters = {}
+        if parameters.get("allow_unsafe_methods") is True:
+            parameters["allow_unsafe_methods"] = False
+        return cls(
+            action=action,
+            parameters=parameters,
+            reasoning=str(data.get("reasoning") or ""),
+        )
+
+
 class ConversationPlanner:
     def __init__(self, llm_config: dict[str, Any]) -> None:
         self.llm_config = llm_config
         self.client = create_llm_client(llm_config)
         self.model = str(llm_config.get("model", "gpt-5.5"))
-        self.messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self.messages: list[dict[str, str]] = [
+            {"role": "system", "content": ACTION_SYSTEM_PROMPT}
+        ]
 
     def plan(self, user_message: str) -> AgentIntent:
-        self.messages.append({"role": "user", "content": user_message})
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ]
         try:
             response = self.client.responses.create(
                 model=self.model,
-                input=self.messages,
+                input=messages,
                 max_output_tokens=900,
             )
         except OpenAIError as exc:
             raise LLMConfigError(f"LLM planning failed: {exc}") from exc
         output_text = str(getattr(response, "output_text", "")).strip()
-        self.messages.append({"role": "assistant", "content": output_text})
         return parse_intent_json(output_text)
+
+    def next_action(self, user_message: str, state: dict[str, Any]) -> AgentAction:
+        prompt = {
+            "user_message": user_message,
+            "agent_state": state,
+        }
+        self.messages.append(
+            {
+                "role": "user",
+                "content": json.dumps(prompt, ensure_ascii=False, indent=2),
+            }
+        )
+        try:
+            response = self.client.responses.create(
+                model=self.model,
+                input=self.messages,
+                max_output_tokens=1000,
+            )
+        except OpenAIError as exc:
+            raise LLMConfigError(f"LLM action planning failed: {exc}") from exc
+        output_text = str(getattr(response, "output_text", "")).strip()
+        self.messages.append({"role": "assistant", "content": output_text})
+        return parse_action_json(output_text)
 
 
 def parse_intent_json(output_text: str) -> AgentIntent:
@@ -125,6 +221,13 @@ def parse_intent_json(output_text: str) -> AgentIntent:
             }
         )
     return intent
+
+
+def parse_action_json(output_text: str) -> AgentAction:
+    data = json.loads(extract_json_object(output_text))
+    if not isinstance(data, dict):
+        raise ValueError("LLM action planner must return a JSON object.")
+    return AgentAction.from_mapping(data)
 
 
 def extract_json_object(text: str) -> str:

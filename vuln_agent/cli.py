@@ -10,7 +10,12 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 from vuln_agent import __version__
-from vuln_agent.agent import AgentRunResult, ConversationPlanner, run_agent_intent
+from vuln_agent.agent import (
+    AgentConversationResult,
+    AgentRunResult,
+    ConversationPlanner,
+    run_agent_conversation,
+)
 from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
@@ -95,33 +100,30 @@ def create_conversation_planner(llm_config: dict[str, object]) -> ConversationPl
 
 def handle_agent_message(planner: ConversationPlanner, message: str, app_config: object) -> None:
     try:
-        intent = planner.plan(message)
+        result = run_agent_conversation(planner, message, app_config)
     except (ValueError, LLMConfigError) as exc:
-        console.print(f"[red]LLM 无法生成可执行计划：{exc}[/red]")
+        console.print(f"[red]Agent 无法生成或执行下一步动作：{exc}[/red]")
         return
-
-    if intent.needs_clarification:
-        console.print(f"[yellow]{intent.clarification_question or '请补充目标和授权信息。'}[/yellow]")
+    print_agent_trace(result)
+    if result.needs_input:
+        console.print(f"[yellow]{result.user_message or '请补充任务信息。'}[/yellow]")
         return
-
-    plan_table = Table(title="Agent Plan")
-    plan_table.add_column("Field")
-    plan_table.add_column("Value")
-    plan_table.add_row("target", str(intent.target))
-    plan_table.add_row("authorized", str(intent.authorization_ack))
-    plan_table.add_row("profile", intent.scan_profile)
-    plan_table.add_row("external_tools", str(intent.external_tools or intent.scan_profile == "full"))
-    plan_table.add_row("nuclei", str(intent.nuclei or intent.scan_profile == "full"))
-    plan_table.add_row("report", str(intent.generate_report))
-    plan_table.add_row("reason", intent.rationale or "-")
-    console.print(plan_table)
-
-    try:
-        result = run_agent_intent(intent, app_config)
-    except Exception as exc:
-        console.print(f"[red]Agent 执行失败：{exc}[/red]")
+    if result.run_result is None:
+        console.print("[red]Agent 没有产出可用结果。[/red]")
         return
-    print_agent_result(result)
+    print_agent_result(result.run_result)
+
+
+def print_agent_trace(result: AgentConversationResult) -> None:
+    if not result.action_trace:
+        return
+    table = Table(title="LLM Action Trace")
+    table.add_column("Step")
+    table.add_column("Action")
+    table.add_column("Reasoning")
+    for index, item in enumerate(result.action_trace, start=1):
+        table.add_row(str(index), str(item.get("action")), str(item.get("reasoning") or "-"))
+    console.print(table)
 
 
 def print_agent_result(result: AgentRunResult) -> None:
