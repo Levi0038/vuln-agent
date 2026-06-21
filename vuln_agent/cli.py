@@ -16,6 +16,7 @@ from vuln_agent.graph import WorkflowOptions, run_workflow
 from vuln_agent.llm import LLMConfigError, check_llm_connection
 from vuln_agent.llm.client import api_key_display_value
 from vuln_agent.memory import MemoryStore
+from vuln_agent.reporting import build_report_data, write_json_report, write_markdown_report
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, ScopeError, build_scope
 from vuln_agent.safety.scope import Scope, Target
@@ -168,7 +169,7 @@ def report(
         typer.Option("--config", "-c", help="Path to config.yaml."),
     ] = None,
 ) -> None:
-    """Show where a report will be generated for a run."""
+    """Regenerate Markdown and JSON reports for a run."""
 
     app_config = load_config(config)
     try:
@@ -177,9 +178,21 @@ def report(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
 
-    report_path = Path(str(metadata["run_dir"])) / "report.md"
-    console.print(f"Report output path: [bold]{report_path}[/bold]")
-    console.print("[yellow]Report generation will be implemented in later stages.[/yellow]")
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    report_data = build_report_data(store, run_id, metadata)
+    report_path = write_markdown_report(report_data, Path(str(metadata["run_dir"])) / "report.md")
+    json_path = write_json_report(report_data, Path(str(metadata["run_dir"])) / "report.json")
+
+    table = Table(title="Report Generated")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("run_id", run_id)
+    table.add_row("markdown", str(report_path))
+    table.add_row("json", str(json_path))
+    table.add_row("findings", str(report_data["findings"]["total"]))
+    table.add_row("tool_failures", str(len(report_data["failures_and_limitations"]["failed_tools"])))
+    console.print(table)
 
 
 @app.command("agent-run")
