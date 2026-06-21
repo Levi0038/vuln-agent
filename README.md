@@ -1,4 +1,4 @@
-# Vuln Agent
+# Vuln Agent 中文说明
 
 `vuln-agent` 是一个面向授权安全测试的命令行漏洞挖掘 agent。
 
@@ -30,6 +30,18 @@ python -m vuln_agent llm-test
 4. 启动对话式 agent：
 
 ```bash
+python vuln-agent.py
+```
+
+也可以直接输入一句自然语言任务：
+
+```bash
+python vuln-agent.py "我确认对 https://example.com 有授权，请做一次完整扫描，允许外部工具和 nuclei，并生成报告"
+```
+
+上面的启动脚本是最终用户推荐入口。下面这种模块方式也可以使用：
+
+```bash
 python -m vuln_agent agent
 ```
 
@@ -42,6 +54,14 @@ python -m vuln_agent agent "我确认对 https://example.com 有授权，请做�
 如果用户没有明确授权，agent 会先追问，不会启动扫描。
 
 ## 用户交互方式
+
+直接运行：
+
+```bash
+python vuln-agent.py
+```
+
+然后在提示符里输入自然语言：
 
 推荐说法：
 
@@ -162,6 +182,8 @@ auth:
 下面这些命令主要是 agent 内部工具层，也可用于调试：
 
 ```bash
+python vuln-agent.py tools
+python vuln-agent.py llm-test
 python -m vuln_agent scan https://example.com --authorized
 python -m vuln_agent agent-run <run_id> --approved --external-tools --nuclei
 python -m vuln_agent recon <run_id>
