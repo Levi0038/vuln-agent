@@ -12,6 +12,7 @@ from vuln_agent import __version__
 from vuln_agent.analysis.attack_surface import build_attack_surface, compact_surface_for_table, persist_attack_surface
 from vuln_agent.analysis.template_selector import select_nuclei_templates
 from vuln_agent.config import load_config
+from vuln_agent.graph import WorkflowOptions, run_workflow
 from vuln_agent.llm import LLMConfigError, check_llm_connection
 from vuln_agent.llm.client import api_key_display_value
 from vuln_agent.memory import MemoryStore
@@ -110,8 +111,20 @@ def resume(
         Path | None,
         typer.Option("--config", "-c", help="Path to config.yaml."),
     ] = None,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve active workflow nodes while resuming."),
+    ] = False,
+    external_tools: Annotated[
+        bool,
+        typer.Option("--external-tools", help="Also run optional external tools during resume."),
+    ] = False,
+    nuclei: Annotated[
+        bool,
+        typer.Option("--nuclei", help="Also run nuclei during the safe scan node."),
+    ] = False,
 ) -> None:
-    """Load an existing run and show its current metadata."""
+    """Resume an existing run through the stage 9 workflow."""
 
     app_config = load_config(config)
     try:
@@ -135,7 +148,16 @@ def resume(
     ):
         table.add_row(key, str(metadata.get(key)))
     console.print(table)
-    console.print("[yellow]Resume execution will be implemented in later stages.[/yellow]")
+    state = execute_workflow_for_metadata(
+        run_id=run_id,
+        metadata=metadata,
+        app_config=app_config,
+        approved=approved,
+        external_tools=external_tools,
+        nuclei=nuclei,
+        resume=True,
+    )
+    print_workflow_result(state)
 
 
 @app.command()
@@ -158,6 +180,50 @@ def report(
     report_path = Path(str(metadata["run_dir"])) / "report.md"
     console.print(f"Report output path: [bold]{report_path}[/bold]")
     console.print("[yellow]Report generation will be implemented in later stages.[/yellow]")
+
+
+@app.command("agent-run")
+def agent_run(
+    run_id: Annotated[str, typer.Argument(help="Run id to execute through the workflow.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to config.yaml."),
+    ] = None,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve active workflow nodes."),
+    ] = False,
+    external_tools: Annotated[
+        bool,
+        typer.Option("--external-tools", help="Also run optional external tools."),
+    ] = False,
+    nuclei: Annotated[
+        bool,
+        typer.Option("--nuclei", help="Also run nuclei during the safe scan node."),
+    ] = False,
+    fresh: Annotated[
+        bool,
+        typer.Option("--fresh", help="Start workflow from INIT even if previous steps exist."),
+    ] = False,
+) -> None:
+    """Run the stage 9 workflow for an initialized scan."""
+
+    app_config = load_config(config)
+    try:
+        metadata = load_run(run_id, app_config)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    state = execute_workflow_for_metadata(
+        run_id=run_id,
+        metadata=metadata,
+        app_config=app_config,
+        approved=approved,
+        external_tools=external_tools,
+        nuclei=nuclei,
+        resume=not fresh,
+    )
+    print_workflow_result(state)
 
 
 @app.command("asset-scope")
@@ -637,6 +703,64 @@ def nuclei_scan(
     table.add_row("selected_templates", str(len(selection_plan.templates)))
     table.add_row("selected_tags", ", ".join(selection_plan.tags) or "-")
     console.print(table)
+
+
+def execute_workflow_for_metadata(
+    *,
+    run_id: str,
+    metadata: dict[str, object],
+    app_config: object,
+    approved: bool,
+    external_tools: bool,
+    nuclei: bool,
+    resume: bool,
+):
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    store.initialize()
+    return run_workflow(
+        run_id=run_id,
+        target=str(metadata["target"]),
+        run_dir=Path(str(metadata["run_dir"])),
+        store=store,
+        config=app_config,
+        scope=scope_from_metadata(metadata),
+        options=WorkflowOptions(
+            approved_active=approved,
+            external_tools=external_tools,
+            run_nuclei=nuclei,
+        ),
+        resume=resume,
+    )
+
+
+def print_workflow_result(state: object) -> None:
+    current_node = getattr(state, "current_node")
+    error = getattr(state, "error")
+    completed_nodes = getattr(state, "completed_nodes")
+    store = getattr(state, "store")
+    run_id = str(getattr(state, "run_id"))
+    steps = store.list_workflow_steps(run_id)
+
+    table = Table(title="Workflow Result")
+    table.add_column("Field")
+    table.add_column("Value")
+    table.add_row("run_id", run_id)
+    table.add_row("current_node", getattr(current_node, "value", str(current_node)))
+    table.add_row("completed_this_run", str(len(completed_nodes)))
+    table.add_row("error", str(error.get("message")) if isinstance(error, dict) else "-")
+    console.print(table)
+
+    steps_table = Table(title="Workflow Steps")
+    steps_table.add_column("Node")
+    steps_table.add_column("Status")
+    steps_table.add_column("Finished")
+    for step in steps:
+        steps_table.add_row(
+            str(step["node_name"]),
+            str(step["status"]),
+            str(step["finished_at"] or "-"),
+        )
+    console.print(steps_table)
 
 
 def fetch_endpoint_urls(store: MemoryStore, run_id: str) -> list[str]:

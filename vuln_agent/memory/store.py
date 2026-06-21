@@ -436,6 +436,92 @@ class MemoryStore:
             connection.commit()
             return int(cursor.lastrowid)
 
+    def start_workflow_step(
+        self,
+        run_id: str,
+        node_name: str,
+        input_json: dict[str, Any] | None = None,
+    ) -> int:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO workflow_steps(run_id, node_name, status, input_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (run_id, node_name, "running", dump_json(input_json or {})),
+            )
+            connection.commit()
+            return int(cursor.lastrowid)
+
+    def finish_workflow_step(
+        self,
+        step_id: int,
+        status: str,
+        output_json: dict[str, Any] | None = None,
+        error_json: dict[str, Any] | None = None,
+    ) -> None:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE workflow_steps
+                SET status = ?,
+                    finished_at = CURRENT_TIMESTAMP,
+                    output_json = ?,
+                    error_json = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    dump_json(output_json) if output_json is not None else None,
+                    dump_json(error_json) if error_json is not None else None,
+                    step_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError(f"Workflow step not found: {step_id}")
+            connection.commit()
+
+    def latest_workflow_step(self, run_id: str) -> dict[str, Any] | None:
+        return self.fetch_one(
+            """
+            SELECT id, node_name, status, started_at, finished_at, output_json, error_json
+            FROM workflow_steps
+            WHERE run_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (run_id,),
+        )
+
+    def workflow_step_completed(self, run_id: str, node_name: str) -> bool:
+        row = self.fetch_one(
+            """
+            SELECT id
+            FROM workflow_steps
+            WHERE run_id = ? AND node_name = ? AND status = 'completed'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (run_id, node_name),
+        )
+        return row is not None
+
+    def list_workflow_steps(self, run_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT id, node_name, status, started_at, finished_at, output_json, error_json
+                    FROM workflow_steps
+                    WHERE run_id = ?
+                    ORDER BY id
+                    """,
+                    (run_id,),
+                ).fetchall()
+            ]
+            return int(cursor.lastrowid)
+
     def insert_artifact(
         self,
         run_id: str,
@@ -506,6 +592,34 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_findings_run_evidence_hash
         ON findings(run_id, evidence_hash)
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS workflow_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            node_name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            finished_at TEXT,
+            input_json TEXT NOT NULL DEFAULT '{}',
+            output_json TEXT,
+            error_json TEXT,
+            FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_run_node
+        ON workflow_steps(run_id, node_name)
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_run_status
+        ON workflow_steps(run_id, status)
         """
     )
 

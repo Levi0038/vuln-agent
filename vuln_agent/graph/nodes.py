@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from vuln_agent.analysis.attack_surface import build_attack_surface, persist_attack_surface
+from vuln_agent.analysis.template_selector import select_nuclei_templates
+from vuln_agent.graph.states import WorkflowNode, WorkflowState
+from vuln_agent.safety import RiskPolicy
+from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
+
+
+def run_node(node: WorkflowNode, state: WorkflowState) -> dict[str, Any]:
+    if state.options.fail_at == node:
+        raise RuntimeError(f"intentional workflow failure at {node.value}")
+    handlers = {
+        WorkflowNode.INIT: init_node,
+        WorkflowNode.SCOPE_CHECK: scope_node,
+        WorkflowNode.PASSIVE_RECON: passive_recon_node,
+        WorkflowNode.ACTIVE_RECON: active_recon_node,
+        WorkflowNode.CRAWL: crawl_node,
+        WorkflowNode.SURFACE_MODEL: surface_node,
+        WorkflowNode.SCAN_PLAN: scan_plan_node,
+        WorkflowNode.SAFE_SCAN: safe_scan_node,
+        WorkflowNode.VERIFY: verify_node,
+        WorkflowNode.TRIAGE: triage_node,
+        WorkflowNode.REPORT: report_node,
+        WorkflowNode.DONE: done_node,
+    }
+    return handlers[node](state)
+
+
+def init_node(state: WorkflowState) -> dict[str, Any]:
+    state.store.update_run_status(state.run_id, "workflow_running")
+    return {"status": "workflow initialized"}
+
+
+def scope_node(state: WorkflowState) -> dict[str, Any]:
+    value = {
+        "target": state.scope.target.normalized,
+        "mode": state.scope.mode,
+        "allowed_domains": list(state.scope.allowed_domains),
+        "allowed_ips": list(state.scope.allowed_ips),
+        "active_testing_requires_in_scope": state.scope.active_testing_requires_in_scope,
+    }
+    state.store.insert_observation(
+        run_id=state.run_id,
+        source_tool="workflow",
+        observation_type="scope_check",
+        value=value,
+        confidence=1.0,
+    )
+    return value
+
+
+def passive_recon_node(state: WorkflowState) -> dict[str, Any]:
+    tool_inputs: list[tuple[str, dict[str, Any]]] = [
+        ("web_probe", {"url": state.target}),
+        ("dns_probe", {"url": state.target}),
+        ("robots_probe", {"url": state.target}),
+        ("sitemap_probe", {"url": state.target}),
+    ]
+    if state.target.startswith("https://"):
+        tool_inputs.append(("tls_probe", {"url": state.target}))
+    return execute_tools(state, tool_inputs, approved=False)
+
+
+def active_recon_node(state: WorkflowState) -> dict[str, Any]:
+    if not state.options.external_tools:
+        return persist_skip(state, "active_recon", "external tools disabled")
+    tool_inputs = [
+        ("pd_httpx", {"url": state.target}),
+        ("nmap", {"url": state.target}),
+    ]
+    return execute_tools(state, tool_inputs, approved=False)
+
+
+def crawl_node(state: WorkflowState) -> dict[str, Any]:
+    tool_inputs: list[tuple[str, dict[str, Any]]] = [("site_crawl", {"url": state.target})]
+    if state.options.external_tools:
+        tool_inputs.append(("katana", {"url": state.target, "depth": 2}))
+        tool_inputs.append(("swagger_probe", {"url": state.target}))
+    return execute_tools(state, tool_inputs, approved=False)
+
+
+def surface_node(state: WorkflowState) -> dict[str, Any]:
+    observation_id = persist_attack_surface(state.store, state.run_id)
+    surface = build_attack_surface(state.store, state.run_id)
+    return {
+        "observation_id": observation_id,
+        "endpoint_count": surface["endpoint_count"],
+        "parameter_count": surface["parameter_count"],
+    }
+
+
+def scan_plan_node(state: WorkflowState) -> dict[str, Any]:
+    nuclei_config = state.config.nuclei
+    selection_plan = select_nuclei_templates(
+        store=state.store,
+        run_id=state.run_id,
+        nuclei_config=nuclei_config,
+        project_root=state.config.project_root,
+    )
+    value = selection_plan.to_observation()
+    state.store.insert_observation(
+        run_id=state.run_id,
+        source_tool="workflow",
+        observation_type="scan_plan",
+        value=value,
+        confidence=0.85,
+    )
+    return {
+        "mode": selection_plan.mode,
+        "selected_templates": len(selection_plan.templates),
+        "selected_tags": selection_plan.tags,
+    }
+
+
+def safe_scan_node(state: WorkflowState) -> dict[str, Any]:
+    if not state.options.approved_active:
+        return persist_skip(state, "safe_scan", "active scan approval missing")
+    endpoint_urls = fetch_endpoint_urls(state.store, state.run_id)
+    tool_inputs: list[tuple[str, dict[str, Any]]] = [
+        ("safe_scan", {"url": state.target, "endpoint_urls": endpoint_urls})
+    ]
+    if state.options.run_nuclei:
+        nuclei_config = state.config.nuclei
+        plan = select_nuclei_templates(
+            store=state.store,
+            run_id=state.run_id,
+            nuclei_config=nuclei_config,
+            project_root=state.config.project_root,
+        )
+        tool_inputs.append(
+            (
+                "nuclei",
+                {
+                    "url": state.target,
+                    "endpoint_urls": endpoint_urls,
+                    "templates": plan.templates,
+                    "tags": plan.tags,
+                    "exclude_tags": plan.exclude_tags,
+                    "severity": nuclei_config.get("severity", []),
+                    "rate_limit": nuclei_config.get("rate_limit", 2),
+                    "max_targets": nuclei_config.get("max_targets", 100),
+                },
+            )
+        )
+    return execute_tools(state, tool_inputs, approved=True)
+
+
+def verify_node(state: WorkflowState) -> dict[str, Any]:
+    row = state.store.fetch_one(
+        """
+        SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN verified_at IS NOT NULL THEN 1 ELSE 0 END) AS verified,
+            SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed,
+            SUM(CASE WHEN status = 'probable' THEN 1 ELSE 0 END) AS probable
+        FROM findings
+        WHERE run_id = ?
+        """,
+        (state.run_id,),
+    )
+    value = dict(row or {})
+    state.store.insert_observation(
+        run_id=state.run_id,
+        source_tool="workflow",
+        observation_type="verify_summary",
+        value=value,
+        confidence=1.0,
+    )
+    return value
+
+
+def triage_node(state: WorkflowState) -> dict[str, Any]:
+    rows = fetch_all(
+        state.store,
+        """
+        SELECT severity, status, COUNT(*) AS count
+        FROM findings
+        WHERE run_id = ?
+        GROUP BY severity, status
+        ORDER BY severity, status
+        """,
+        (state.run_id,),
+    )
+    value = {"finding_groups": rows}
+    state.store.insert_observation(
+        run_id=state.run_id,
+        source_tool="workflow",
+        observation_type="triage_summary",
+        value=value,
+        confidence=0.9,
+    )
+    return value
+
+
+def report_node(state: WorkflowState) -> dict[str, Any]:
+    row = state.store.fetch_one(
+        "SELECT COUNT(*) AS count FROM findings WHERE run_id = ?",
+        (state.run_id,),
+    )
+    value = {
+        "report_ready": True,
+        "finding_count": int(row["count"] if row else 0),
+        "report_path": str(Path(state.run_dir) / "report.md"),
+    }
+    state.store.insert_observation(
+        run_id=state.run_id,
+        source_tool="workflow",
+        observation_type="report_plan",
+        value=value,
+        confidence=0.8,
+    )
+    return value
+
+
+def done_node(state: WorkflowState) -> dict[str, Any]:
+    state.store.update_run_status(state.run_id, "done", finished=True)
+    return {"status": "done"}
+
+
+def execute_tools(
+    state: WorkflowState,
+    tool_inputs: list[tuple[str, dict[str, Any]]],
+    approved: bool,
+) -> dict[str, Any]:
+    context = ToolCallContext(
+        run_id=state.run_id,
+        run_dir=state.run_dir,
+        scope=state.scope,
+        approved=approved,
+    )
+    executor = ToolExecutor(
+        registry=default_registry(),
+        store=state.store,
+        risk_policy=RiskPolicy(
+            allow_passive=True,
+            allow_active=approved,
+            allow_intrusive=False,
+        ),
+    )
+    results = []
+    for tool_name, tool_input in tool_inputs:
+        execution = executor.execute(tool_name, tool_input, context)
+        results.append(
+            {
+                "tool": tool_name,
+                "tool_run_id": execution.tool_run_id,
+                "status": execution.result.status.value,
+                "error_type": execution.result.error_type.value if execution.result.error_type else None,
+            }
+        )
+    return {"tools": results}
+
+
+def persist_skip(state: WorkflowState, node_name: str, reason: str) -> dict[str, Any]:
+    value = {"skipped": True, "reason": reason}
+    state.store.insert_observation(
+        run_id=state.run_id,
+        source_tool="workflow",
+        observation_type=f"{node_name}_skipped",
+        value=value,
+        confidence=1.0,
+    )
+    return value
+
+
+def fetch_endpoint_urls(store: Any, run_id: str) -> list[str]:
+    with store.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT DISTINCT url
+            FROM endpoints
+            WHERE run_id = ?
+            ORDER BY id
+            LIMIT 500
+            """,
+            (run_id,),
+        ).fetchall()
+    return [str(row["url"]) for row in rows]
+
+
+def fetch_all(store: Any, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    with store.connect() as connection:
+        return [dict(row) for row in connection.execute(query, params).fetchall()]
