@@ -18,7 +18,15 @@ from vuln_agent.tools.recon import decode_body, fetch_url, normalize_url
 MAX_CRAWL_ITEMS = 300
 MAX_KATANA_ITEMS = 1000
 API_PATH_PATTERN = re.compile(
-    r"""["'](?P<path>/(?:api|v\d+|graphql|admin|upload|auth|login|swagger|openapi)[^"' <>()\\]*)["']""",
+    r"""["'](?P<path>(?:https?://[^"' <>()\\]+|/(?:api|v\d+|graphql|admin|upload|auth|login|logout|oauth|sso|swagger|openapi|student|teacher|user|role|permission|file|download|export)[^"' <>()\\]*|(?:api|v\d+|graphql|admin|upload|auth|login|logout|oauth|sso|student|teacher|user|role|permission|file|download|export)/[^"' <>()\\]*))["']""",
+    re.IGNORECASE,
+)
+FETCH_AXIOS_PATTERN = re.compile(
+    r"""(?:fetch|axios(?:\.\w+)?|open)\(\s*["'](?P<path>[^"' <>()\\]+)["']""",
+    re.IGNORECASE,
+)
+ROUTE_PATH_PATTERN = re.compile(
+    r"""(?:path|url|api|endpoint)\s*:\s*["'](?P<path>/[^"' <>()\\]+)["']""",
     re.IGNORECASE,
 )
 SWAGGER_PATHS = (
@@ -51,8 +59,16 @@ class SiteCrawlTool(BaseTool):
         response = fetch_url(url, self.spec.timeout_seconds)
         body_text = decode_body(response.body, response.headers)
         parsed = ParsedPage.from_html(body_text, url)
-        parsed.api_paths.extend(fetch_script_api_paths(parsed.scripts, url, self.spec.timeout_seconds))
+        script_result = fetch_script_api_paths(parsed.scripts, url, self.spec.timeout_seconds)
+        parsed.api_paths.extend(script_result["paths"])
         output = build_crawl_output(url, response.status_code, parsed)
+        output["observations"].append(
+            {
+                "type": "javascript_api_summary",
+                "value": script_result,
+                "confidence": 0.85,
+            }
+        )
         return ToolResult.ok(output=output, stdout="\n".join(item["url"] for item in output["endpoints"]))
 
 
@@ -114,7 +130,8 @@ class SwaggerProbeTool(BaseTool):
     )
 
     def validate_input(self, raw_input: dict[str, Any]) -> dict[str, Any]:
-        return {"url": normalize_url(raw_input)}
+        raw_url = str(raw_input.get("url") or "").strip()
+        return {"url": raw_url if raw_url.startswith(("http://", "https://")) else normalize_url(raw_input)}
 
     def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
         base_url = tool_input["url"]
@@ -333,25 +350,37 @@ def extract_query_parameters(url: str, method: str = "GET") -> list[dict[str, An
 
 def extract_api_paths(html: str, base_url: str) -> list[str]:
     paths = []
-    for match in API_PATH_PATTERN.finditer(html):
-        paths.append(urljoin(base_url, match.group("path")))
+    for pattern in (API_PATH_PATTERN, FETCH_AXIOS_PATTERN, ROUTE_PATH_PATTERN):
+        for match in pattern.finditer(html):
+            paths.append(normalize_discovered_path(match.group("path"), base_url))
     return unique_items(paths)
 
 
-def fetch_script_api_paths(script_urls: list[str], base_url: str, timeout_seconds: int) -> list[str]:
+def fetch_script_api_paths(script_urls: list[str], base_url: str, timeout_seconds: int) -> dict[str, Any]:
     parsed_base = urlparse(base_url)
     paths: list[str] = []
+    scripts_checked = 0
+    scripts_failed = 0
     for script_url in unique_items(script_urls)[:20]:
         parsed_script = urlparse(script_url)
         if parsed_script.hostname != parsed_base.hostname:
             continue
+        scripts_checked += 1
         try:
             response = fetch_url(script_url, timeout_seconds)
         except (ConnectionError, TimeoutError):
+            scripts_failed += 1
             continue
         body_text = decode_body(response.body, response.headers)
         paths.extend(extract_api_paths(body_text, script_url))
-    return unique_items(paths)
+    unique_paths = unique_items(paths)
+    return {
+        "scripts_seen": len(unique_items(script_urls)),
+        "scripts_checked": scripts_checked,
+        "scripts_failed": scripts_failed,
+        "paths": unique_paths[:MAX_CRAWL_ITEMS],
+        "truncated": len(unique_paths) > MAX_CRAWL_ITEMS,
+    }
 
 
 def looks_like_openapi(body_text: str) -> bool:
@@ -360,13 +389,19 @@ def looks_like_openapi(body_text: str) -> bool:
 
 
 def render_with_playwright(url: str, timeout_seconds: int) -> str:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
-            page.goto(url, wait_until="networkidle", timeout=timeout_seconds * 1000)
+            try:
+                page.goto(url, wait_until="networkidle", timeout=timeout_seconds * 1000)
+            except PlaywrightTimeoutError:
+                # 一些站点存在长连接或轮询请求，networkidle 会误判为一直未完成。
+                page.goto(url, wait_until="domcontentloaded", timeout=max(10, timeout_seconds // 2) * 1000)
+                page.wait_for_timeout(1500)
             return page.content()
         finally:
             browser.close()
@@ -399,6 +434,13 @@ def unique_items(values: list[str]) -> list[str]:
         seen.add(cleaned)
         unique.append(cleaned)
     return unique
+
+
+def normalize_discovered_path(path: str, base_url: str) -> str:
+    cleaned = path.strip()
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    return urljoin(base_url, cleaned if cleaned.startswith("/") else f"/{cleaned}")
 
 
 def find_katana() -> str | None:

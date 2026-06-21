@@ -50,6 +50,8 @@ class WorkflowOptions:
     approved_active: bool = False
     external_tools: bool = False
     run_nuclei: bool = False
+    prefer_browser_crawl: bool = False
+    spa_url: str | None = None
     fail_at: WorkflowNode | None = None
 
 
@@ -73,5 +75,7 @@ class WorkflowState:
             "approved_active": self.options.approved_active,
             "external_tools": self.options.external_tools,
             "run_nuclei": self.options.run_nuclei,
+            "prefer_browser_crawl": self.options.prefer_browser_crawl,
+            "spa_url": self.options.spa_url,
             "node": node.value,
         }

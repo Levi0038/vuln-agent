@@ -10,6 +10,7 @@ from vuln_agent.agent.planner import (
 from vuln_agent.agent.runner import (
     AgentConversationResult,
     AgentRunResult,
+    AgentSessionState,
     run_agent_conversation,
 )
 
@@ -18,6 +19,7 @@ __all__ = [
     "AgentConversationResult",
     "AgentIntent",
     "AgentRunResult",
+    "AgentSessionState",
     "ConversationPlanner",
     "parse_action_json",
     "parse_intent_json",

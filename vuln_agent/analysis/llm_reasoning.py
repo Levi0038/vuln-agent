@@ -26,6 +26,7 @@ def build_llm_safe_context(store: MemoryStore, run_id: str) -> dict[str, Any]:
         "counts": counts,
         "recent_tool_results": fetch_recent_tool_results(store, run_id),
         "attack_surface_hints": fetch_attack_surface_hints(store, run_id),
+        "asset_hints": fetch_asset_hints(store, run_id),
         "finding_summaries": fetch_finding_summaries(store, run_id),
         "false_positive_memory": fetch_false_positive_memory(store, run_id),
     }
@@ -43,6 +44,175 @@ def build_tool_catalog(registry: Any) -> list[dict[str, Any]]:
         for tool in registry.list()
         if tool.spec.risk_level.value != "intrusive"
     ]
+
+
+def compress_tool_execution(tool_name: str, parsed_result: dict[str, Any]) -> dict[str, Any]:
+    output = parsed_result.get("output") if isinstance(parsed_result.get("output"), dict) else {}
+    endpoints = [item for item in output.get("endpoints", []) if isinstance(item, dict)]
+    parameters = [item for item in output.get("parameters", []) if isinstance(item, dict)]
+    findings = [item for item in output.get("findings", []) if isinstance(item, dict)]
+    observations = [item for item in output.get("observations", []) if isinstance(item, dict)]
+    errors = [item for item in output.get("errors", []) if isinstance(item, dict)]
+    endpoint_urls = [str(item.get("url") or "") for item in endpoints if item.get("url")]
+    summary = {
+        "tool": tool_name,
+        "status": parsed_result.get("status"),
+        "message": parsed_result.get("message"),
+        "counts": {
+            "endpoints": len(endpoints),
+            "parameters": len(parameters),
+            "findings": len(findings),
+            "observations": len(observations),
+        },
+        "sample_endpoints": endpoint_urls[:10],
+        "finding_titles": [str(item.get("title") or "") for item in findings[:10] if item.get("title")],
+        "security_hints": infer_security_hints(endpoint_urls, findings, observations),
+    }
+    payload_probe_results = extract_payload_probe_results(tool_name, observations)
+    if payload_probe_results:
+        summary["payload_probe_results"] = payload_probe_results
+    payload_probe_errors = extract_payload_probe_errors(tool_name, errors)
+    if payload_probe_errors:
+        summary["payload_probe_errors"] = payload_probe_errors
+    return summary
+
+
+def extract_payload_probe_results(
+    tool_name: str,
+    observations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if tool_name != "llm_payload_probe":
+        return []
+    results = []
+    for item in observations[:10]:
+        if item.get("type") != "llm_payload_probe_result":
+            continue
+        value = item.get("value") if isinstance(item.get("value"), dict) else {}
+        results.append(
+            {
+                "vulnerability_type": value.get("vulnerability_type"),
+                "url": value.get("url"),
+                "parameter": value.get("parameter"),
+                "payload": value.get("payload"),
+                "expected_observation": value.get("expected_observation"),
+                "baseline_status": value.get("baseline_status"),
+                "test_status": value.get("test_status"),
+                "status_changed": value.get("status_changed"),
+                "body_length_delta": value.get("body_length_delta"),
+                "payload_reflected_raw": value.get("payload_reflected_raw"),
+                "payload_reflected_after_html_decode": value.get("payload_reflected_after_html_decode"),
+                "reflection_context": value.get("reflection_context"),
+                "finding_status": value.get("finding_status"),
+                "severity": value.get("severity"),
+                "response_excerpt": compact_text(value.get("response_excerpt"), 220),
+                "summary": value.get("summary"),
+            }
+        )
+    return results
+
+
+def compact_text(value: Any, max_length: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_length:
+        return text
+    return text[: max_length - 1] + "…"
+
+
+def extract_payload_probe_errors(
+    tool_name: str,
+    errors: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if tool_name != "llm_payload_probe":
+        return []
+    results = []
+    for item in errors[:10]:
+        probe = item.get("probe") if isinstance(item.get("probe"), dict) else {}
+        results.append(
+            {
+                "url": item.get("test_url") or probe.get("url"),
+                "parameter": probe.get("parameter"),
+                "method": probe.get("method"),
+                "vulnerability_type": probe.get("vulnerability_type"),
+                "error": compact_text(item.get("error"), 220),
+            }
+        )
+    return results
+
+
+def derive_reasoning_cues(
+    safe_context: dict[str, Any],
+    intent_hints: dict[str, Any],
+) -> dict[str, Any]:
+    counts = safe_context.get("counts") if isinstance(safe_context.get("counts"), dict) else {}
+    hints = safe_context.get("attack_surface_hints") if isinstance(safe_context.get("attack_surface_hints"), dict) else {}
+    endpoints = [
+        str(item.get("url") or "")
+        for item in hints.get("recent_endpoints", [])
+        if isinstance(item, dict)
+    ]
+    asset_hints = safe_context.get("asset_hints") if isinstance(safe_context.get("asset_hints"), dict) else {}
+    candidate_assets = asset_hints.get("candidate_assets") if isinstance(asset_hints.get("candidate_assets"), list) else []
+    findings = safe_context.get("finding_summaries")
+    finding_items = findings if isinstance(findings, list) else []
+    tool_results = safe_context.get("recent_tool_results")
+    recent_tools = tool_results if isinstance(tool_results, list) else []
+    failed_tools = [
+        item
+        for item in recent_tools
+        if isinstance(item, dict) and item.get("status") not in {None, "ok"}
+    ]
+    cues = []
+    if intent_hints.get("wants_vulnerability_hunt"):
+        cues.append("用户目标是漏洞挖掘，优先根据证据选择验证工具，而不是固定跑完整流程。")
+    if intent_hints.get("has_spa_fragment"):
+        cues.append("目标包含 SPA hash 路由，优先使用浏览器爬取并保留原始 spa_url。")
+    if int(counts.get("endpoints", 0) or 0) == 0:
+        cues.append("当前 endpoint 为空，应先建立攻击面，例如 web_probe/site_crawl/playwright_crawl。")
+    if int(counts.get("assets", 0) or 0) <= 2 and not any(item.get("tool") == "asset_discovery" for item in recent_tools if isinstance(item, dict)):
+        cues.append("当前资产面较窄；如果目标是域名，应考虑 asset_discovery 查询子域名和测绘平台候选资产。")
+    if candidate_assets:
+        cues.append("已发现 candidate 资产；不要直接主动测试，应先让用户筛选或只做被动验证。")
+    if endpoints and any(any(token in url.lower() for token in ("login", "auth", "student", "teacher")) for url in endpoints):
+        cues.append("已发现登录或身份相关入口，下一步应考虑认证上下文、Burp/HAR 导入或权限类验证。")
+    if endpoints and any("upload" in url.lower() for url in endpoints):
+        cues.append("已发现上传入口，下一步应考虑文件上传低风险验证。")
+    if endpoints and any("/api/" in url.lower() or "graphql" in url.lower() for url in endpoints):
+        cues.append("已发现 API/GraphQL 攻击面，下一步应考虑未授权、IDOR、Mass Assignment 或 GraphQL 检测。")
+    if finding_items:
+        cues.append("已有 finding，下一步应 reflect 生成可验证假设，或使用 llm_payload_probe 让 LLM 自行设计低风险 payload 复核高价值 finding。")
+    if any(
+        isinstance(item, dict)
+        and any(token in str(item.get("title", "")).lower() for token in ("xss", "sql", "xxe", "ssrf", "redirect"))
+        for item in finding_items
+    ):
+        cues.append("存在注入/反射/重定向类疑似漏洞；优先调用 llm_payload_probe，而不是重复爬取或选择会跳过的 nuclei 泛扫。")
+    if failed_tools:
+        cues.append("存在失败工具，下一步应换工具、降级策略，或在报告中说明限制。")
+    return {
+        "cues": cues,
+        "recommended_loop": "hypothesis -> targeted_tool -> reflection -> adjust",
+        "avoid": ["blind_full_workflow_repetition", "repeating_same_tool_without_new_evidence", "choosing_nuclei_when_it_will_be_deferred"],
+    }
+
+
+def infer_security_hints(
+    endpoint_urls: list[str],
+    findings: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+) -> list[str]:
+    hints = []
+    lowered_urls = [url.lower() for url in endpoint_urls]
+    if any(any(token in url for token in ("login", "auth", "student", "teacher")) for url in lowered_urls):
+        hints.append("identity_or_login_surface")
+    if any("upload" in url for url in lowered_urls):
+        hints.append("upload_surface")
+    if any("/api/" in url or "graphql" in url for url in lowered_urls):
+        hints.append("api_or_graphql_surface")
+    if findings:
+        hints.append("findings_need_verification")
+    if any(str(item.get("type") or "").lower() == "javascript_api_summary" for item in observations):
+        hints.append("javascript_api_extraction_available")
+    return hints
 
 
 def finding_hypothesis_from_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -147,10 +317,22 @@ def fetch_recent_tool_results(store: MemoryStore, run_id: str) -> list[dict[str,
                     for key, value in output.items()
                     if isinstance(value, list)
                 },
-                "message": parsed.get("message"),
+                "message": normalize_tool_message(parsed.get("message")),
             }
         )
     return results
+
+
+def normalize_tool_message(value: Any) -> str | None:
+    if not value:
+        return None
+    text = str(value)
+    lowered = text.lower()
+    if "err_connection_reset" in lowered or "10054" in text or "connection reset" in lowered:
+        return "连接被远端重置，原因未确认；可能是服务异常、过滤策略或网络中断。"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "请求超时，原因未确认；建议缩小目标、降低并发或改用轻量请求。"
+    return text[:300]
 
 
 def fetch_attack_surface_hints(store: MemoryStore, run_id: str) -> dict[str, Any]:
@@ -179,6 +361,32 @@ def fetch_attack_surface_hints(store: MemoryStore, run_id: str) -> dict[str, Any
         (run_id,),
     )
     return {"parameters": parameter_rows, "recent_endpoints": endpoint_rows}
+
+
+def fetch_asset_hints(store: MemoryStore, run_id: str) -> dict[str, Any]:
+    candidate_rows = fetch_all(
+        store,
+        """
+        SELECT host, ip, port, scheme, source
+        FROM assets
+        WHERE run_id = ? AND scope_status = 'candidate'
+        ORDER BY id DESC
+        LIMIT 30
+        """,
+        (run_id,),
+    )
+    in_scope_rows = fetch_all(
+        store,
+        """
+        SELECT host, ip, port, scheme, source
+        FROM assets
+        WHERE run_id = ? AND scope_status = 'in_scope'
+        ORDER BY id DESC
+        LIMIT 30
+        """,
+        (run_id,),
+    )
+    return {"candidate_assets": candidate_rows, "in_scope_assets": in_scope_rows}
 
 
 def fetch_finding_summaries(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:

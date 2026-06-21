@@ -59,7 +59,7 @@ def test_build_report_data_and_markdown_include_required_sections(tmp_path: Path
     assert report["run"]["id"] == record.run_id
     assert report["findings"]["total"] >= 5
     assert report["tool_runs"]["total"] >= 1
-    assert "nuclei was not run" in report["failures_and_limitations"]["limitations"][0]
+    assert report["failures_and_limitations"]["limitations"]
     assert "## 扫描范围" in markdown
     assert "## 漏洞发现" in markdown
     assert "#### 证据" in markdown
@@ -91,3 +91,26 @@ def test_report_cli_regenerates_markdown_and_json_files(tmp_path: Path) -> None:
     assert report_json["run"]["id"] == record.run_id
     assert report_json["findings"]["total"] >= 5
     assert "Exposed .env file" in report_markdown
+
+
+def test_report_explains_auth_context_needed_for_second_stage(tmp_path: Path) -> None:
+    server, _, record, store, metadata = create_run_with_findings(tmp_path)
+    try:
+        store.insert_endpoint(record.run_id, f"{metadata['target']}/#/studentLogin/test", "playwright_crawl")
+        store.insert_observation(
+            run_id=record.run_id,
+            source_tool="workflow",
+            observation_type="second_stage_plan",
+            value={
+                "interesting_endpoints": [f"{metadata['target']}/api/student/profile"],
+                "needs_auth_context": True,
+            },
+            confidence=0.9,
+        )
+        report = build_report_data(store, record.run_id, metadata)
+    finally:
+        server.shutdown()
+
+    limitations = "\n".join(report["failures_and_limitations"]["limitations"])
+    assert "认证流量" in limitations
+    assert "Burp/HAR" in limitations

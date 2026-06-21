@@ -70,7 +70,7 @@ def build_report_data(
     )
     workflow_steps = store.list_workflow_steps(run_id)
     observations = fetch_recent_observations(store, run_id)
-    failures = summarize_failures(tool_runs, workflow_steps)
+    failures = summarize_failures(tool_runs, workflow_steps, endpoints, observations)
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "run": {
@@ -274,6 +274,8 @@ def suggest_remediation(finding: dict[str, Any]) -> str:
 def summarize_failures(
     tool_runs: list[dict[str, Any]],
     workflow_steps: list[dict[str, Any]],
+    endpoints: list[dict[str, Any]] | None = None,
+    observations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     failed_tools = [
         {
@@ -281,9 +283,12 @@ def summarize_failures(
             "status": row["status"],
             "error_type": row.get("error_type"),
             "stderr_path": row.get("stderr_path"),
+            "message": concise_failure_message(
+                row.get("parsed", {}).get("message") if isinstance(row.get("parsed"), dict) else None
+            ),
         }
         for row in tool_runs
-        if row["status"] != "ok"
+        if row["status"] != "ok" and not is_deferred_tool(row)
     ]
     failed_steps = [
         {
@@ -296,12 +301,30 @@ def summarize_failures(
     ]
     limitations = []
     tool_names = {row["tool_name"] for row in tool_runs}
-    if "nuclei" not in tool_names:
-        limitations.append("nuclei was not run in this workflow or scan.")
+    if any(is_deferred_tool(row) for row in tool_runs):
+        limitations.append(
+            "nuclei 泛模板扫描已延期：交互式模式不再执行容易超时的 broad/tag 扫描；如需深入，请指定模板或使用 nuclei-scan 做长时间扫描。"
+        )
     if "katana" not in tool_names and "playwright_crawl" not in tool_names:
-        limitations.append("External or browser-based crawling was not observed in this run.")
+        limitations.append("本轮没有观察到外部爬虫或浏览器渲染爬取结果。")
+    endpoint_urls = [str(item.get("url", "")) for item in (endpoints or [])]
+    if any(
+        any(token in url.lower() for token in ("login", "auth", "student", "teacher"))
+        for url in endpoint_urls
+    ) and not any(name in tool_names for name in ("business_logic", "traffic_import")):
+        limitations.append(
+            "发现登录或身份相关入口，但缺少认证流量、Cookie、HAR 或 Burp 导入；因此无法可靠验证 IDOR、越权等业务逻辑漏洞。"
+        )
+    if any(
+        observation_value(item).get("needs_auth_context")
+        for item in (observations or [])
+        if item.get("type") == "second_stage_plan"
+    ):
+        limitations.append(
+            "二阶段规划识别到需要认证上下文的攻击面；提供测试账号或 Burp/HAR 流量后，可以继续深入 IDOR 与权限检查。"
+        )
     if not tool_runs:
-        limitations.append("No tool runs were recorded.")
+        limitations.append("本轮没有记录到工具调用。")
     return {
         "failed_tools": failed_tools,
         "failed_workflow_steps": failed_steps,
@@ -338,3 +361,29 @@ def load_json_object(value: Any) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return loaded if isinstance(loaded, dict) else {}
+
+
+def observation_value(item: dict[str, Any]) -> dict[str, Any]:
+    value = item.get("value")
+    if isinstance(value, dict):
+        return value
+    return load_json_object(item.get("value_json"))
+
+
+def is_deferred_tool(row: dict[str, Any]) -> bool:
+    parsed = row.get("parsed") if isinstance(row.get("parsed"), dict) else {}
+    message = str(parsed.get("message") or "").lower()
+    return row.get("tool_name") == "nuclei" and "nuclei deferred" in message
+
+
+def concise_failure_message(value: Any) -> str | None:
+    if not value:
+        return None
+    text = str(value)
+    lowered = text.lower()
+    if "err_connection_reset" in lowered or "10054" in text or "connection reset" in lowered:
+        return "连接被远端重置，原因未确认；已降级为轻量 HTTP 证据分析。"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "工具执行超时；建议缩小目标范围或改用少量精确验证。"
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    return first_line[:240] if first_line else None

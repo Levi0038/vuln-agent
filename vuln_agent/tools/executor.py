@@ -76,6 +76,9 @@ class ToolExecutor:
             result = ToolResult.error(ToolErrorType.UNKNOWN, str(exc))
 
         stdout_path, stderr_path = self._write_artifacts(tool_run_id, tool.spec.name, result, context)
+        persistence_summary = self._persist_result_entities(tool.spec.name, tool_run_id, result, context)
+        if result.output is not None:
+            result.output.setdefault("persistence", persistence_summary)
         self.store.finish_tool_run(
             tool_run_id,
             status=result.status.value,
@@ -84,7 +87,6 @@ class ToolExecutor:
             parsed_json=result.to_parsed_json(),
             error_type=result.error_type.value if result.error_type else None,
         )
-        self._persist_result_entities(tool.spec.name, tool_run_id, result, context)
         return ToolExecution(
             tool_run_id=tool_run_id,
             result=result,
@@ -109,7 +111,7 @@ class ToolExecutor:
                 f"Tool requires approval: {spec.name}",
             )
         if spec.active_target_required or spec.target_scope_required:
-            target_url = str(tool_input.get("url") or tool_input.get("target") or "")
+            target_url = extract_scope_target(tool_input)
             if not target_url:
                 return ToolResult.error(
                     ToolErrorType.PARSER_ERROR,
@@ -152,7 +154,8 @@ class ToolExecutor:
             parsed_json=result.to_parsed_json(),
             error_type=result.error_type.value if result.error_type else None,
         )
-        self._persist_result_entities(tool_name, tool_run_id, result, context)
+        persistence_summary = self._persist_result_entities(tool_name, tool_run_id, result, context)
+        result.output.setdefault("persistence", persistence_summary)
         return ToolExecution(tool_run_id=tool_run_id, result=result)
 
     def _write_artifacts(
@@ -195,10 +198,20 @@ class ToolExecutor:
         tool_run_id: int,
         result: ToolResult,
         context: ToolCallContext,
-    ) -> None:
+    ) -> dict[str, int]:
+        summary = {
+            "assets": 0,
+            "endpoints": 0,
+            "parameters": 0,
+            "observations": 0,
+            "findings_raw": len([item for item in result.output.get("findings", []) if isinstance(item, dict)]),
+            "findings_persisted": 0,
+            "findings_merged_or_updated": 0,
+        }
         for asset in result.output.get("assets", []):
             if isinstance(asset, dict):
                 self._insert_asset(tool_name, asset, context)
+                summary["assets"] += 1
         for endpoint in result.output.get("endpoints", []):
             if isinstance(endpoint, dict):
                 self.store.insert_endpoint(
@@ -208,9 +221,11 @@ class ToolExecutor:
                     status_code=endpoint.get("status_code"),
                     source=tool_name,
                 )
+                summary["endpoints"] += 1
         for parameter in result.output.get("parameters", []):
             if isinstance(parameter, dict):
                 self._insert_parameter(tool_name, parameter, context)
+                summary["parameters"] += 1
         for observation in result.output.get("observations", []):
             if isinstance(observation, dict):
                 self.store.insert_observation(
@@ -220,6 +235,7 @@ class ToolExecutor:
                     value=dict(observation.get("value", {})),
                     confidence=float(observation.get("confidence", 0.0)),
                 )
+                summary["observations"] += 1
         for finding in result.output.get("findings", []):
             if isinstance(finding, dict):
                 normalized = normalize_finding(finding)
@@ -243,6 +259,18 @@ class ToolExecutor:
                     )
                     if endpoint_row:
                         endpoint_id = int(endpoint_row["id"])
+                existing = None
+                if final_finding.dedup_key or final_finding.evidence_hash:
+                    existing = self.store.fetch_one(
+                        """
+                        SELECT id
+                        FROM findings
+                        WHERE run_id = ? AND (dedup_key = ? OR evidence_hash = ?)
+                        ORDER BY id
+                        LIMIT 1
+                        """,
+                        (context.run_id, final_finding.dedup_key, final_finding.evidence_hash),
+                    )
                 self.store.insert_finding(
                     run_id=context.run_id,
                     title=final_finding.title,
@@ -258,6 +286,11 @@ class ToolExecutor:
                     verification_note=verification.note,
                     verified=verification.status is not None,
                 )
+                if existing:
+                    summary["findings_merged_or_updated"] += 1
+                else:
+                    summary["findings_persisted"] += 1
+        return summary
 
     def _insert_asset(
         self,
@@ -335,3 +368,15 @@ class ToolExecutor:
         if port:
             target = f"{target}:{port}"
         return classify_discovered_url(target, context.scope).value
+
+
+def extract_scope_target(tool_input: dict[str, Any]) -> str:
+    direct = str(tool_input.get("url") or tool_input.get("target") or "")
+    if direct:
+        return direct
+    probes = tool_input.get("probes")
+    if isinstance(probes, list):
+        for probe in probes:
+            if isinstance(probe, dict) and probe.get("url"):
+                return str(probe["url"])
+    return ""

@@ -138,6 +138,136 @@ def test_nuclei_command_supports_excluded_tags(tmp_path: Path) -> None:
     assert record.run_id
 
 
+def test_nuclei_input_splits_severity_values_from_tags(tmp_path: Path) -> None:
+    _, _, context, executor = make_context(tmp_path)
+    tool = executor.registry.get("nuclei")
+
+    tool_input = tool.validate_input(
+        {
+            "url": "https://example.com",
+            "tags": ["low", "medium", "info", "misconfig", "exposure"],
+            "severity": ["high"],
+            "max_targets": 100,
+        }
+    )
+
+    assert tool_input["tags"] == ["misconfig", "exposure"]
+    assert tool_input["severity"] == ["high", "low", "medium", "info"]
+    assert tool_input["max_targets"] == 10
+    assert context.run_id
+
+
+def test_nuclei_target_selection_filters_low_value_urls(tmp_path: Path) -> None:
+    _, _, context, _ = make_context(tmp_path, "https://example.com")
+    targets = nuclei.select_targets(
+        {
+            "url": "https://example.com",
+            "endpoint_urls": [
+                "https://example.com/static/js/app.js",
+                "https://example.com/review?bookid=1&access_token=" + "a" * 120,
+                "https://example.com/login",
+                "https://cdn.example.net/lib.js",
+                "https://example.com/api/user?id=1",
+            ],
+            "max_targets": 20,
+        },
+        context,
+    )
+
+    assert "https://example.com" in targets
+    assert "https://example.com/login" in targets
+    assert "https://example.com/api/user?id=1" in targets
+    assert all("/static/" not in item for item in targets)
+    assert all("access_token" not in item for item in targets)
+
+
+def test_nuclei_returns_partial_results_when_later_batch_times_out(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _, _, context, executor = make_context(tmp_path)
+    monkeypatch.setattr(nuclei, "find_nuclei", lambda: "nuclei")
+    calls = {"count": 0}
+
+    def fake_run_command(command, timeout):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return subprocess.CompletedProcess(command, 0, sample_nuclei_jsonl(), "")
+        raise TimeoutError("batch timed out")
+
+    monkeypatch.setattr(nuclei, "run_command", fake_run_command)
+
+    execution = executor.execute(
+        "nuclei",
+        {
+            "url": "https://example.com",
+            "endpoint_urls": [f"https://example.com/path-{index}" for index in range(8)],
+            "templates": ["exposures/files/.env.yaml"],
+            "tags": ["exposure"],
+            "severity": ["high"],
+            "max_targets": 10,
+        },
+        context,
+    )
+
+    summaries = [
+        item
+        for item in execution.result.output.get("observations", [])
+        if item.get("type") == "nuclei_summary"
+    ]
+    assert execution.result.status == ToolStatus.OK
+    assert execution.result.output["findings"]
+    assert summaries[-1]["value"]["partial"] is True
+    assert summaries[-1]["value"]["timed_out_batches"] == 1
+
+
+def test_nuclei_defers_broad_multi_target_scan_in_interactive_mode(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _, _, context, executor = make_context(tmp_path)
+    monkeypatch.setattr(nuclei, "find_nuclei", lambda: "nuclei")
+
+    execution = executor.execute(
+        "nuclei",
+        {
+            "url": "https://example.com",
+            "endpoint_urls": [f"https://example.com/path-{index}" for index in range(5)],
+            "tags": ["exposure", "misconfig", "cve"],
+            "severity": ["low", "medium", "high"],
+            "max_targets": 10,
+        },
+        context,
+    )
+
+    assert execution.result.status == ToolStatus.SKIPPED
+    assert execution.result.error_type == ToolErrorType.PERMISSION_DENIED
+    assert "nuclei deferred" in str(execution.result.message)
+
+
+def test_nuclei_defers_tag_scan_in_interactive_mode_even_for_single_target(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _, _, context, executor = make_context(tmp_path)
+    monkeypatch.setattr(nuclei, "find_nuclei", lambda: "nuclei")
+
+    execution = executor.execute(
+        "nuclei",
+        {
+            "url": "https://example.com",
+            "tags": ["exposure"],
+            "severity": ["low", "medium", "high"],
+            "interactive_mode": True,
+        },
+        context,
+    )
+
+    assert execution.result.status == ToolStatus.SKIPPED
+    assert execution.result.error_type == ToolErrorType.PERMISSION_DENIED
+    assert "explicit nuclei templates" in str(execution.result.message)
+
+
 def test_nuclei_reports_missing_binary(tmp_path: Path, monkeypatch) -> None:
     _, _, context, executor = make_context(tmp_path)
     monkeypatch.setattr(nuclei, "find_nuclei", lambda: None)

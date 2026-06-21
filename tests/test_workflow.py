@@ -81,6 +81,42 @@ def test_workflow_emits_tool_progress_events(tmp_path: Path) -> None:
     assert any(event.get("tool") == "site_crawl" for event in events)
 
 
+def test_workflow_prefers_browser_crawl_for_spa_hash_routes(tmp_path: Path) -> None:
+    server, target_url = start_server()
+    events = []
+    try:
+        _, config, record, metadata, store = create_test_run(tmp_path, target_url)
+
+        run_workflow(
+            run_id=record.run_id,
+            target=target_url,
+            run_dir=record.run_dir,
+            store=store,
+            config=config,
+            scope=scope_from_metadata(metadata),
+            options=WorkflowOptions(
+                approved_active=False,
+                prefer_browser_crawl=True,
+                spa_url=f"{target_url}/#/studentLogin/test",
+            ),
+            progress_callback=events.append,
+        )
+
+        playwright = store.fetch_one(
+            """
+            SELECT tool_name
+            FROM tool_runs
+            WHERE run_id = ? AND tool_name = 'playwright_crawl'
+            """,
+            (record.run_id,),
+        )
+    finally:
+        server.shutdown()
+
+    assert playwright == {"tool_name": "playwright_crawl"}
+    assert any(event.get("tool") == "playwright_crawl" for event in events)
+
+
 def test_workflow_resume_skips_completed_nodes(tmp_path: Path) -> None:
     server, target_url = start_server()
     try:

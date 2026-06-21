@@ -80,9 +80,15 @@ def active_recon_node(state: WorkflowState) -> dict[str, Any]:
 
 def crawl_node(state: WorkflowState) -> dict[str, Any]:
     tool_inputs: list[tuple[str, dict[str, Any]]] = [("site_crawl", {"url": state.target})]
+    if state.options.prefer_browser_crawl:
+        tool_inputs.append(
+            ("playwright_crawl", {"url": state.options.spa_url or state.target})
+        )
     if state.options.external_tools:
         tool_inputs.append(("katana", {"url": state.target, "depth": 2}))
         tool_inputs.append(("swagger_probe", {"url": state.target}))
+        if not state.options.prefer_browser_crawl:
+            tool_inputs.append(("playwright_crawl", {"url": state.target}))
     return execute_tools(state, tool_inputs, approved=False)
 
 
@@ -119,14 +125,69 @@ def scan_plan_node(state: WorkflowState) -> dict[str, Any]:
     }
 
 
+def second_stage_candidates(store: Any, run_id: str) -> dict[str, Any]:
+    endpoints = fetch_endpoint_urls(store, run_id)
+    interesting = []
+    for url in endpoints:
+        lowered = url.lower()
+        if any(
+            token in lowered
+            for token in (
+                "login",
+                "auth",
+                "student",
+                "teacher",
+                "admin",
+                "upload",
+                "/api/",
+                "graphql",
+                "swagger",
+                "openapi",
+            )
+        ):
+            interesting.append(url)
+    return {
+        "interesting_endpoints": interesting[:100],
+        "needs_auth_context": any(
+            any(token in url.lower() for token in ("login", "auth", "student", "teacher"))
+            for url in interesting
+        ),
+        "has_upload_surface": any("upload" in url.lower() for url in interesting),
+        "has_api_surface": any("/api/" in url.lower() or "graphql" in url.lower() for url in interesting),
+    }
+
+
 def safe_scan_node(state: WorkflowState) -> dict[str, Any]:
     if not state.options.approved_active:
         return persist_skip(state, "safe_scan", "active scan approval missing")
     endpoint_urls = fetch_endpoint_urls(state.store, state.run_id)
+    second_stage = second_stage_candidates(state.store, state.run_id)
+    if second_stage["interesting_endpoints"]:
+        state.store.insert_observation(
+            run_id=state.run_id,
+            source_tool="workflow",
+            observation_type="second_stage_plan",
+            value={
+                **second_stage,
+                "strategy": "Run targeted low-risk validation on login/upload/API surfaces and request auth traffic if needed.",
+            },
+            confidence=0.9,
+        )
     tool_inputs: list[tuple[str, dict[str, Any]]] = [
         ("safe_scan", {"url": state.target, "endpoint_urls": endpoint_urls}),
         ("advanced_vuln_scan", {"url": state.target, "endpoint_urls": endpoint_urls}),
     ]
+    if second_stage["interesting_endpoints"]:
+        tool_inputs.append(
+            (
+                "advanced_vuln_scan",
+                {
+                    "url": state.target,
+                    "endpoint_urls": second_stage["interesting_endpoints"],
+                    "phase": "second_stage_targeted",
+                },
+            )
+        )
     if state.options.run_nuclei:
         nuclei_config = state.config.nuclei
         plan = select_nuclei_templates(
@@ -147,6 +208,7 @@ def safe_scan_node(state: WorkflowState) -> dict[str, Any]:
                     "severity": nuclei_config.get("severity", []),
                     "rate_limit": nuclei_config.get("rate_limit", 2),
                     "max_targets": nuclei_config.get("max_targets", 100),
+                    "interactive_mode": True,
                 },
             )
         )
@@ -309,6 +371,7 @@ def execute_tools(
         )
         execution = executor.execute(tool_name, tool_input, context)
         entity_counts = summarize_tool_result(execution.result.output)
+        highlights = summarize_security_highlights(execution.result.output)
         emit_node_progress(
             state,
             "workflow_tool_finished",
@@ -317,6 +380,7 @@ def execute_tools(
             status=execution.result.status.value,
             error_type=execution.result.error_type.value if execution.result.error_type else None,
             counts=entity_counts,
+            highlights=highlights,
             message=f"工具 {tool_name} 执行完成",
         )
         results.append(
@@ -326,6 +390,7 @@ def execute_tools(
                 "status": execution.result.status.value,
                 "error_type": execution.result.error_type.value if execution.result.error_type else None,
                 "counts": entity_counts,
+                "highlights": highlights,
             }
         )
     return {"tools": results}
@@ -352,6 +417,21 @@ def summarize_tool_result(output: dict[str, Any]) -> dict[str, int]:
         "observations": len(output.get("observations", [])),
         "findings": len(output.get("findings", [])),
     }
+
+
+def summarize_security_highlights(output: dict[str, Any]) -> list[str]:
+    urls = [str(item.get("url", "")) for item in output.get("endpoints", []) if isinstance(item, dict)]
+    findings = [str(item.get("title", "")) for item in output.get("findings", []) if isinstance(item, dict)]
+    highlights = []
+    if any(any(token in url.lower() for token in ("login", "auth", "student", "teacher")) for url in urls):
+        highlights.append("发现登录/身份相关入口")
+    if any("upload" in url.lower() for url in urls):
+        highlights.append("发现上传相关入口")
+    if any("/api/" in url.lower() or "graphql" in url.lower() for url in urls):
+        highlights.append("发现 API/GraphQL 攻击面")
+    if findings:
+        highlights.append(f"产生 {len(findings)} 条发现")
+    return highlights
 
 
 def persist_skip(state: WorkflowState, node_name: str, reason: str) -> dict[str, Any]:

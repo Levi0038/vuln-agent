@@ -171,6 +171,22 @@ def test_katana_parser_truncates_large_output() -> None:
     assert parsed["observations"][-1]["value"]["truncated_lines"] == 3
 
 
+def test_extract_api_paths_from_spa_javascript_patterns() -> None:
+    html = """
+    fetch('/api/student/info?id=1')
+    axios.post('/auth/login', {})
+    const endpoint = { url: '/upload/avatar' }
+    const absolute = 'https://example.com/graphql'
+    """
+
+    paths = crawl.extract_api_paths(html, "https://example.com/app.js")
+
+    assert "https://example.com/api/student/info?id=1" in paths
+    assert "https://example.com/auth/login" in paths
+    assert "https://example.com/upload/avatar" in paths
+    assert "https://example.com/graphql" in paths
+
+
 def fetch_all(store: MemoryStore, query: str, params: tuple[object, ...]) -> list[dict[str, object]]:
     with store.connect() as connection:
         return [dict(row) for row in connection.execute(query, params).fetchall()]

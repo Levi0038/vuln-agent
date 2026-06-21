@@ -4,11 +4,13 @@ from pathlib import Path
 from typing import Any
 
 from vuln_agent.safety import RiskLevel
+from vuln_agent.tools.asset_discovery import AssetDiscoveryTool
 from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolResult, ToolSpec
 from vuln_agent.tools.advanced_vuln import AdvancedVulnScanTool
 from vuln_agent.tools.business_logic import BusinessLogicTool
 from vuln_agent.tools.crawl import KatanaTool, PlaywrightCrawlerTool, SiteCrawlTool, SwaggerProbeTool
 from vuln_agent.tools.external import NmapTool, ProjectDiscoveryHttpxTool
+from vuln_agent.tools.llm_payload_probe import LLMPayloadProbeTool
 from vuln_agent.tools.nuclei import NucleiTool
 from vuln_agent.tools.plugins import load_plugin_tools
 from vuln_agent.tools.safe_scan import SafeScanTool
@@ -117,6 +119,7 @@ def default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(EchoDiscoveryTool())
     registry.register(ActiveScopeCheckTool())
+    registry.register(AssetDiscoveryTool())
     registry.register(FailingTool())
     registry.register(WebProbeTool())
     registry.register(DnsProbeTool())
@@ -130,6 +133,7 @@ def default_registry() -> ToolRegistry:
     registry.register(ProjectDiscoveryHttpxTool())
     registry.register(NmapTool())
     registry.register(NucleiTool())
+    registry.register(LLMPayloadProbeTool())
     registry.register(SafeScanTool())
     registry.register(AdvancedVulnScanTool())
     registry.register(BusinessLogicTool())

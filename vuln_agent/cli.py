@@ -6,13 +6,16 @@ from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
+from rich.text import Text
 
 from vuln_agent import __version__
 from vuln_agent.agent import (
     AgentConversationResult,
     AgentRunResult,
+    AgentSessionState,
     ConversationPlanner,
     run_agent_conversation,
 )
@@ -89,6 +92,7 @@ def agent_chat(
 
     console.print("[bold]vuln-agent 对话模式已启动。[/bold]")
     console.print("请用自然语言描述目标和授权情况；输入 exit 或 quit 退出。")
+    session_state = AgentSessionState()
     while True:
         user_message = Prompt.ask("[bold cyan]你[/bold cyan]").strip()
         if user_message.lower() in {"exit", "quit", "q", "退出"}:
@@ -96,14 +100,24 @@ def agent_chat(
             return
         if not user_message:
             continue
-        handle_agent_message(planner, user_message, app_config)
+        session_state = handle_agent_message(
+            planner,
+            user_message,
+            app_config,
+            session_state=session_state,
+        )
 
 
 def create_conversation_planner(llm_config: dict[str, object]) -> ConversationPlanner:
     return ConversationPlanner(llm_config)
 
 
-def handle_agent_message(planner: ConversationPlanner, message: str, app_config: object) -> None:
+def handle_agent_message(
+    planner: ConversationPlanner,
+    message: str,
+    app_config: object,
+    session_state: AgentSessionState | None = None,
+) -> AgentSessionState:
     try:
         console.rule("[bold cyan]Agent Progress[/bold cyan]")
         result = run_agent_conversation(
@@ -111,18 +125,20 @@ def handle_agent_message(planner: ConversationPlanner, message: str, app_config:
             message,
             app_config,
             progress_callback=print_agent_progress,
+            session_state=session_state,
         )
     except (ValueError, LLMConfigError) as exc:
         console.print(f"[red]Agent 无法生成或执行下一步动作：{exc}[/red]")
-        return
-    print_agent_trace(result)
+        return session_state or AgentSessionState()
+    next_session = result.session_state or session_state or AgentSessionState()
     if result.needs_input:
         console.print(f"[yellow]{result.user_message or '请补充任务信息。'}[/yellow]")
-        return
+        return next_session
     if result.run_result is None:
         console.print("[red]Agent 没有产出可用结果。[/red]")
-        return
-    print_agent_result(result.run_result)
+        return next_session
+    print_agent_summary(result.run_result)
+    return next_session
 
 
 def print_agent_trace(result: AgentConversationResult) -> None:
@@ -137,6 +153,319 @@ def print_agent_trace(result: AgentConversationResult) -> None:
     console.print(table)
 
 
+def print_agent_summary(result: AgentRunResult) -> None:
+    report_data = load_agent_report_data(result)
+    console.rule("[bold green]Agent Summary[/bold green]")
+    if not report_data:
+        console.print(
+            f"本轮扫描已完成，run_id={result.run_id}，发现 {result.findings} 条结果；"
+            f"报告已保存到 {result.report_markdown}。"
+        )
+        return
+
+    assets = report_data.get("assets", {})
+    endpoints = report_data.get("endpoints", {})
+    findings = report_data.get("findings", {})
+    failures = report_data.get("failures_and_limitations", {})
+    observations = report_data.get("observations", [])
+    finding_items = findings.get("items", []) if isinstance(findings.get("items"), list) else []
+    severity = findings.get("by_severity", {}) if isinstance(findings.get("by_severity"), dict) else {}
+
+    console.print(
+        f"我已经完成这一轮证据驱动测试：识别到 [bold]{assets.get('total', 0)}[/bold] 个资产、"
+        f"[bold]{endpoints.get('total', 0)}[/bold] 个端点，记录 [bold]{findings.get('total', 0)}[/bold] 条发现。"
+    )
+    by_scope = assets.get("by_scope", {}) if isinstance(assets.get("by_scope"), dict) else {}
+    candidate_count = int(by_scope.get("candidate", 0) or 0)
+    if candidate_count:
+        console.print(f"[cyan]其中 {candidate_count} 个是候选资产，建议筛选后再进行主动测试。[/cyan]")
+        candidate_lines = build_candidate_asset_lines(assets)
+        for line in candidate_lines[:5]:
+            console.print(f"[dim]- {line}[/dim]")
+    console.print(f"严重度分布：{json.dumps(severity, ensure_ascii=False)}")
+
+    if finding_items:
+        table = Table(title="主要发现")
+        table.add_column("Severity")
+        table.add_column("Title")
+        table.add_column("URL")
+        table.add_column("Status")
+        for item in finding_items[:8]:
+            table.add_row(
+                str(item.get("severity") or "-"),
+                str(item.get("title") or "-"),
+                compact_url(str(item.get("url") or "-"), 80),
+                str(item.get("status") or "-"),
+            )
+        console.print(table)
+        evidence_lines = build_finding_evidence_lines(finding_items)
+        if evidence_lines:
+            console.print("[cyan]关键证据：[/cyan]")
+            for line in evidence_lines[:5]:
+                console.print(f"- {line}")
+    probe_lines = build_payload_probe_lines(observations)
+    if probe_lines:
+        console.print("[cyan]Payload 复核结果：[/cyan]")
+        for line in probe_lines[:6]:
+            console.print(f"- {line}")
+    if not finding_items and not probe_lines:
+        console.print("本轮没有记录明确 finding，但这不代表目标没有漏洞，只代表当前证据不足。")
+
+    limitation_items = failures.get("limitations", []) if isinstance(failures, dict) else []
+    failed_tools = failures.get("failed_tools", []) if isinstance(failures, dict) else []
+    if failed_tools or limitation_items:
+        console.print("[yellow]限制与失败：[/yellow]")
+        for item in failed_tools[:5]:
+            reason = item.get("message") or item.get("error_type") or item.get("status")
+            console.print(
+                f"- 工具 {item.get('tool_name')} 未完成，原因：{reason}"
+            )
+        for item in limitation_items[:5]:
+            console.print(f"- {item}")
+
+    next_steps = build_next_step_suggestions(report_data, observations)
+    if next_steps:
+        console.print("[cyan]还可以继续深入的方向：[/cyan]")
+        for index, item in enumerate(next_steps, start=1):
+            console.print(f"{index}. {item}")
+    quick_replies = build_quick_replies(report_data)
+    if quick_replies:
+        console.print("[cyan]你可以直接回复：[/cyan]")
+        for item in quick_replies:
+            console.print(f"- {item}")
+
+    console.print(f"[dim]run_id: {result.run_id}[/dim]")
+    console.print(f"[dim]详细报告: {result.report_markdown}[/dim]")
+    console.print(f"[dim]结构化数据: {result.report_json}[/dim]")
+
+
+def load_agent_report_data(result: AgentRunResult) -> dict[str, Any] | None:
+    if not result.report_json or not Path(result.report_json).is_file():
+        return None
+    try:
+        return json.loads(Path(result.report_json).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def compact_url(value: str, max_length: int) -> str:
+    if len(value) <= max_length:
+        return value
+    return value[: max_length - 3] + "..."
+
+
+def compact_reasoning_for_progress(value: str, max_length: int = 34) -> str:
+    text = " ".join(str(value or "").split())
+    key_phrases = (
+        "需要先获取目标的 HTTP 状态",
+        "通过静态爬取提取链接",
+        "尝试浏览器爬取",
+        "检查是否暴露 Swagger/OpenAPI 文档",
+        "读取 robots.txt",
+        "读取 sitemap.xml",
+        "执行低风险配置检查",
+        "进入低风险漏洞验证",
+        "使用 nuclei 对少量高价值目标进行模板验证",
+        "生成报告",
+    )
+    for phrase in key_phrases:
+        if phrase in text:
+            return phrase
+    if len(text) <= max_length:
+        return text
+    return text[: max_length - 1] + "…"
+
+
+def build_finding_evidence_lines(finding_items: list[Any]) -> list[str]:
+    lines = []
+    for item in finding_items:
+        if not isinstance(item, dict):
+            continue
+        evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+        pieces = []
+        if evidence.get("parameter"):
+            pieces.append(f"参数 {evidence['parameter']}")
+        if evidence.get("payload"):
+            pieces.append(f"payload `{compact_url(str(evidence['payload']), 50)}`")
+        if evidence.get("marker"):
+            pieces.append(f"marker `{evidence['marker']}`")
+        if evidence.get("reflection_context"):
+            pieces.append(f"反射上下文 {evidence['reflection_context']}")
+        if evidence.get("payload_reflected_raw") is True:
+            pieces.append("原样反射")
+        if evidence.get("payload_reflected_after_html_decode") is True:
+            pieces.append("HTML 解码后可见")
+        if evidence.get("response_excerpt"):
+            pieces.append(f"片段 `{compact_url(str(evidence['response_excerpt']).replace(chr(10), ' '), 90)}`")
+        if pieces:
+            lines.append(f"{item.get('title')}: " + "；".join(pieces))
+    return lines
+
+
+def build_candidate_asset_lines(assets: dict[str, Any]) -> list[str]:
+    items = assets.get("items", []) if isinstance(assets.get("items"), list) else []
+    lines = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("scope_status") != "candidate":
+            continue
+        host = item.get("host") or item.get("ip") or "-"
+        source = item.get("source") or "-"
+        ip = f" ip={item.get('ip')}" if item.get("ip") else ""
+        lines.append(f"候选资产 {host}{ip}，来源 {source}，需要确认授权范围后再主动测试")
+    return lines
+
+
+def build_payload_probe_lines(observations: list[Any]) -> list[str]:
+    lines = []
+    for item in observations:
+        if not isinstance(item, dict) or item.get("type") != "llm_payload_probe_result":
+            continue
+        value = item.get("value") if isinstance(item.get("value"), dict) else {}
+        lines.append(format_payload_probe_result(value))
+    return lines
+
+
+def format_payload_probe_result(value: dict[str, Any]) -> str:
+    payload = compact_url(str(value.get("payload") or "-"), 60)
+    parameter = value.get("parameter") or "-"
+    status = value.get("finding_status") or "-"
+    reflected = describe_reflection_result(value)
+    context = value.get("reflection_context") or "-"
+    code_pair = f"{value.get('baseline_status', '-')}/{value.get('test_status', '-')}"
+    url = compact_url(str(value.get("url") or "-"), 100)
+    summary = value.get("summary") or ""
+    excerpt = compact_url(" ".join(str(value.get("response_excerpt") or "").split()), 100)
+    pieces = [
+        f"参数 {parameter}",
+        f"payload `{payload}`",
+        f"请求 {url}",
+        f"HTTP {code_pair}",
+        f"结果 {status}/{reflected}",
+        f"上下文 {context}",
+    ]
+    if excerpt:
+        pieces.append(f"片段 `{excerpt}`")
+    if summary:
+        pieces.append(str(summary))
+    return "；".join(pieces)
+
+
+def describe_reflection_result(value: dict[str, Any]) -> str:
+    if value.get("payload_reflected_raw"):
+        return "原样反射"
+    if value.get("payload_reflected_after_html_decode"):
+        return "HTML 解码后可见"
+    if value.get("status_changed"):
+        return "未直接反射但响应有差异"
+    return "未见原样反射"
+
+
+def print_payload_probe_progress(summary: dict[str, Any]) -> None:
+    results = summary.get("payload_probe_results")
+    errors = summary.get("payload_probe_errors")
+    has_results = isinstance(results, list) and bool(results)
+    has_errors = isinstance(errors, list) and bool(errors)
+    if not has_results and not has_errors:
+        return
+    console.print("      [bold cyan]Payload 复核过程[/bold cyan]")
+    if isinstance(results, list):
+        for index, item in enumerate(results[:5], start=1):
+            if not isinstance(item, dict):
+                continue
+            console.print(f"      [bold]{index}. 参数[/bold] {item.get('parameter') or '-'}")
+            console.print(f"         [dim]URL[/dim] {compact_url(str(item.get('url') or '-'), 120)}")
+            console.print(f"         [dim]Payload[/dim] {compact_url(str(item.get('payload') or '-'), 90)}")
+            console.print(
+                "         "
+                f"[dim]HTTP[/dim] {item.get('baseline_status', '-')}/{item.get('test_status', '-')}；"
+                f"[dim]结果[/dim] {item.get('finding_status') or '-'}，{describe_reflection_result(item)}；"
+                f"[dim]上下文[/dim] {item.get('reflection_context') or '-'}"
+            )
+            excerpt = " ".join(str(item.get("response_excerpt") or "").split())
+            if excerpt:
+                console.print(f"         [dim]响应片段[/dim] {compact_url(excerpt, 140)}")
+            if item.get("summary"):
+                console.print(f"         [cyan]结论[/cyan] {item.get('summary')}")
+    if isinstance(errors, list):
+        for item in errors[:3]:
+            if not isinstance(item, dict):
+                continue
+            console.print(
+                "      [yellow]未完成[/yellow] "
+                f"参数 {item.get('parameter') or '-'}，"
+                f"URL {compact_url(str(item.get('url') or '-'), 100)}，"
+                f"原因：{item.get('error') or '-'}"
+            )
+
+
+def build_next_step_suggestions(
+    report_data: dict[str, Any],
+    observations: list[Any],
+) -> list[str]:
+    suggestions = []
+    endpoints = report_data.get("endpoints", {})
+    endpoint_items = endpoints.get("items", []) if isinstance(endpoints.get("items"), list) else []
+    endpoint_urls = [str(item.get("url") or "").lower() for item in endpoint_items if isinstance(item, dict)]
+    findings = report_data.get("findings", {})
+    finding_items = findings.get("items", []) if isinstance(findings.get("items"), list) else []
+    failures = report_data.get("failures_and_limitations", {})
+    failed_tools = failures.get("failed_tools", []) if isinstance(failures, dict) else []
+
+    limitation_text = "\n".join(
+        str(item) for item in failures.get("limitations", []) if isinstance(failures, dict)
+    ).lower()
+    if "nuclei broad template scanning was deferred" in limitation_text or "nuclei 泛模板扫描已延期" in limitation_text:
+        if not any("llm_payload_probe" == item.get("tool_name") for item in failed_tools if isinstance(item, dict)):
+            suggestions.append("如需模板扫描，可以指定少量 nuclei 模板；当前交互模式优先使用 LLM 生成的精确 payload probe。")
+    elif any("nuclei" == item.get("tool_name") for item in failed_tools if isinstance(item, dict)):
+        suggestions.append("nuclei 本轮未完整跑完，可以下一轮只对少量高价值路径或指定模板重试。")
+    business_logic_denied = any(
+        item.get("tool_name") == "business_logic" and item.get("error_type") == "permission_denied"
+        for item in failed_tools
+        if isinstance(item, dict)
+    )
+    if business_logic_denied:
+        suggestions.append(
+            "business_logic 是内置工具，但它需要至少两个认证身份配置，"
+            "例如两个测试账号的 Cookie/auth header，才能比较 IDOR、越权和业务逻辑差异。"
+        )
+    elif any(any(token in url for token in ("login", "auth", "student", "teacher")) for url in endpoint_urls):
+        suggestions.append("发现登录/身份相关入口；没有认证上下文时，先聚焦公开接口、反射类问题和安全配置。")
+    if any("upload" in url for url in endpoint_urls):
+        suggestions.append("发现上传相关路径，可以继续做低风险文件上传验证：后缀、Content-Type、路径回显和可访问性。")
+    if any("/api/" in url or "graphql" in url for url in endpoint_urls):
+        suggestions.append("发现 API/GraphQL 攻击面，可以继续做未授权访问、Mass Assignment、GraphQL introspection 检测。")
+    if finding_items:
+        suggestions.append("对当前 finding 使用 LLM 生成的低风险 payload probe 逐条复核，确认可复现性和上下文。")
+    if any(
+        isinstance(item, dict)
+        and item.get("type") == "second_stage_plan"
+        and isinstance(item.get("value"), dict)
+        and item["value"].get("needs_auth_context")
+        for item in observations
+    ):
+        suggestions.append("二阶段计划需要认证上下文，提供测试账号或抓包后能继续深入权限类漏洞。")
+    return suggestions[:6]
+
+
+def build_quick_replies(report_data: dict[str, Any]) -> list[str]:
+    findings = report_data.get("findings", {})
+    finding_items = findings.get("items", []) if isinstance(findings.get("items"), list) else []
+    assets = report_data.get("assets", {})
+    by_scope = assets.get("by_scope", {}) if isinstance(assets.get("by_scope"), dict) else {}
+    replies = []
+    if any(
+        isinstance(item, dict)
+        and any(token in str(item.get("title", "")).lower() for token in ("xss", "sql", "xxe", "ssrf", "redirect"))
+        for item in finding_items
+    ):
+        replies.append("继续用 LLM payload probe 复核这个疑似漏洞")
+    if int(by_scope.get("candidate", 0) or 0):
+        replies.append("列出候选资产并让我筛选哪些可以主动测试")
+    replies.extend(["只做公开接口未授权检测", "生成正式报告"])
+    return replies[:4]
+
+
 def print_agent_progress(event: dict[str, Any]) -> None:
     event_type = str(event.get("type") or "")
     message = str(event.get("message") or "")
@@ -144,23 +473,40 @@ def print_agent_progress(event: dict[str, Any]) -> None:
     prefix = f"[dim][{step}][/dim] " if step else ""
 
     if event_type == "thinking":
-        console.print(f"{prefix}[cyan]思考[/cyan] {message}")
+        console.print(f"[dim]{prefix}思考 {message}[/dim]")
         return
 
     if event_type == "action_selected":
         action = str(event.get("action") or "-")
         reasoning = str(event.get("reasoning") or "-")
-        console.print(f"{prefix}[bold]决策[/bold] {message}")
-        console.print(f"      [dim]action={action} reason={reasoning}[/dim]")
+        console.print(f"[bold white]{prefix}判断 {compact_reasoning_for_progress(reasoning)}[/bold white]")
+        decision = Text()
+        decision.append(f"{message}\n", style="bold cyan")
+        decision.append("action: ", style="bold")
+        decision.append(f"{action}\n", style="magenta")
+        decision.append("reason: ", style="bold")
+        decision.append(reasoning, style="bold white")
+        console.print(
+            Panel(
+                decision,
+                title=f"[{step}] LLM 决策" if step else "LLM 决策",
+                border_style="cyan",
+                padding=(0, 1),
+            )
+        )
         return
 
     if event_type == "action_started":
-        console.print(f"{prefix}[yellow]执行[/yellow] {message}")
+        console.print(f"[dim]{prefix}执行 {message}[/dim]")
+        return
+
+    if event_type == "agent_budget_extended":
+        console.print(f"{prefix}[cyan]继续[/cyan] {message}")
         return
 
     if event_type == "workflow_node_started":
         node = str(event.get("node") or "-")
-        console.print(f"      [blue]工作流[/blue] 开始 {node}")
+        console.print(f"[dim]      工作流 开始 {node}[/dim]")
         return
 
     if event_type == "workflow_node_finished":
@@ -169,13 +515,13 @@ def print_agent_progress(event: dict[str, Any]) -> None:
         suffix = ""
         if isinstance(output, dict) and output:
             suffix = " " + json.dumps(output, ensure_ascii=False)
-        console.print(f"      [green]工作流[/green] 完成 {node}{suffix}")
+        console.print(f"[dim]      工作流 完成 {node}{suffix}[/dim]")
         return
 
     if event_type == "workflow_tool_started":
         node = str(event.get("node") or "-")
         tool = str(event.get("tool") or "-")
-        console.print(f"        [blue]工具[/blue] {node} -> {tool} 开始")
+        console.print(f"[dim]        工具 {node} -> {tool} 开始[/dim]")
         return
 
     if event_type == "workflow_tool_finished":
@@ -191,7 +537,31 @@ def print_agent_progress(event: dict[str, Any]) -> None:
                 f" obs={counts.get('observations', 0)}"
                 f" findings={counts.get('findings', 0)}"
             )
-        console.print(f"        [green]工具[/green] {node} -> {tool} 完成 status={status}{suffix}")
+        console.print(f"[dim]        工具 {node} -> {tool} 完成 status={status}{suffix}[/dim]")
+        highlights = event.get("highlights")
+        if isinstance(highlights, list) and highlights:
+            console.print(f"          [bold magenta]线索[/bold magenta] {'；'.join(str(item) for item in highlights)}")
+        return
+
+    if event_type == "agent_tool_finished":
+        tool = str(event.get("tool") or "-")
+        status = str(event.get("status") or "-")
+        summary = event.get("summary")
+        suffix = ""
+        if isinstance(summary, dict) and isinstance(summary.get("counts"), dict):
+            counts = summary["counts"]
+            suffix = (
+                f" endpoints={counts.get('endpoints', 0)}"
+                f" params={counts.get('parameters', 0)}"
+                f" obs={counts.get('observations', 0)}"
+                f" findings={counts.get('findings', 0)}"
+            )
+        console.print(f"[dim]{prefix}工具 {tool} 完成 status={status}{suffix}[/dim]")
+        if isinstance(summary, dict):
+            print_payload_probe_progress(summary)
+            hints = summary.get("security_hints")
+            if isinstance(hints, list) and hints:
+                console.print(f"      [bold magenta]线索[/bold magenta] {'；'.join(str(item) for item in hints)}")
         return
 
     if event_type == "workflow_node_error":
@@ -204,13 +574,13 @@ def print_agent_progress(event: dict[str, Any]) -> None:
         return
 
     if event_type == "report_generated":
-        console.print(f"{prefix}[green]报告[/green] {message}")
+        console.print(f"[dim]{prefix}报告 {message}[/dim]")
         console.print(f"      [dim]Markdown: {event.get('report_markdown')}[/dim]")
         console.print(f"      [dim]JSON: {event.get('report_json')}[/dim]")
         return
 
     if event_type == "action_finished":
-        console.print(f"{prefix}[green]完成[/green] {message}")
+        console.print(f"[dim]{prefix}完成 {message}[/dim]")
         return
 
     if event_type == "needs_input":

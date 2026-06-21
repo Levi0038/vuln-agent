@@ -68,6 +68,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_mutations_per_endpoint": 3,
         },
     },
+    "asset_discovery": {
+        "sources": [
+            "crtsh",
+            "oneforall",
+            "hunter",
+            "fofa",
+            "quake",
+            "zerozone",
+            "daydaymap",
+            "threatbook",
+            "zoomeye",
+            "shodan",
+        ],
+        "max_results": 200,
+        "oneforall_path": "",
+        "platforms": {},
+    },
 }
 
 SENSITIVE_CONFIG_KEYS = {
@@ -134,6 +151,10 @@ class AppConfig:
     @property
     def auth(self) -> dict[str, Any]:
         return dict(self.data.get("auth", DEFAULT_CONFIG["auth"]))
+
+    @property
+    def asset_discovery(self) -> dict[str, Any]:
+        return dict(self.data.get("asset_discovery", DEFAULT_CONFIG["asset_discovery"]))
 
     def sanitized_data(self) -> dict[str, Any]:
         return sanitize_config(self.data)

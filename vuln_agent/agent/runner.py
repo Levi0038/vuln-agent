@@ -1,20 +1,25 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from vuln_agent.agent.planner import AgentAction, ConversationPlanner
+from vuln_agent.agent.intent_policy import apply_intent_overrides, infer_user_intent_hints
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
 from vuln_agent.analysis.llm_reasoning import (
     build_llm_safe_context,
     build_tool_catalog,
+    compress_tool_execution,
+    derive_reasoning_cues,
     persist_llm_finding_hypotheses,
     persist_reflection_finding_hypotheses,
 )
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
 from vuln_agent.analysis.traffic_import import load_traffic_requests, persist_imported_requests
+from vuln_agent.auth import load_auth_profiles
 from vuln_agent.config import AppConfig
 from vuln_agent.graph import WorkflowOptions, run_workflow
 from vuln_agent.memory import MemoryStore
@@ -25,6 +30,7 @@ from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
 
 
 AgentProgressCallback = Callable[[dict[str, Any]], None]
+RUN_ID_PATTERN = re.compile(r"(?<![0-9a-fA-F])\d{8}-\d{6}-[0-9a-fA-F]{8}(?![0-9a-fA-F])")
 
 
 @dataclass(frozen=True)
@@ -47,21 +53,50 @@ class AgentConversationResult:
     needs_input: bool = False
     user_message: str | None = None
     action_trace: list[dict[str, Any]] = field(default_factory=list)
+    session_state: "AgentSessionState | None" = None
+
+
+@dataclass(frozen=True)
+class AgentSessionState:
+    run_id: str | None = None
+    target: str | None = None
+    last_result: dict[str, Any] | None = None
+    action_trace: list[dict[str, Any]] = field(default_factory=list)
+    authorization_ack: bool = False
+    last_user_message: str | None = None
 
 
 def run_agent_conversation(
     planner: ConversationPlanner,
     user_message: str,
     config: AppConfig,
-    max_steps: int = 8,
+    max_steps: int = 16,
     progress_callback: AgentProgressCallback | None = None,
+    session_state: AgentSessionState | None = None,
 ) -> AgentConversationResult:
+    intent_hints = infer_user_intent_hints(user_message)
+    registry = default_registry()
+    session_state = session_state or AgentSessionState()
+    session_state = recover_session_from_message(user_message, config, session_state)
+    notes: list[str] = []
+    action_trace: list[dict[str, Any]] = []
+    last_run_id: str | None = session_state.run_id
     state: dict[str, Any] = {
-        "run_id": None,
-        "target": None,
+        "run_id": session_state.run_id,
+        "target": session_state.target,
+        "user_intent_hints": intent_hints.to_state(),
         "memory": {},
-        "completed_actions": [],
-        "last_result": None,
+        "llm_safe_context": {},
+        "tool_catalog": build_tool_catalog(registry),
+        "reasoning_cues": derive_reasoning_cues({}, intent_hints.to_state()),
+        "completed_actions": session_state.action_trace[-20:],
+        "last_result": session_state.last_result,
+        "session": {
+            "run_id": session_state.run_id,
+            "target": session_state.target,
+            "authorization_ack": session_state.authorization_ack,
+            "last_user_message": session_state.last_user_message,
+        },
         "available_tools": [
             "init_run",
             "import_openapi",
@@ -74,19 +109,51 @@ def run_agent_conversation(
             "finish",
         ],
     }
-    notes: list[str] = []
-    action_trace: list[dict[str, Any]] = []
-    last_run_id: str | None = None
+    if session_state.run_id:
+        try:
+            state.update(build_agent_state(config, session_state.run_id, intent_hints.to_state()))
+            state["last_result"] = session_state.last_result
+            state["completed_actions"] = session_state.action_trace[-20:]
+            state["session"] = {
+                "run_id": session_state.run_id,
+                "target": state.get("target") or session_state.target,
+                "authorization_ack": session_state.authorization_ack,
+                "last_user_message": session_state.last_user_message,
+                "source": "message_run_id" if RUN_ID_PATTERN.search(user_message) else "conversation",
+            }
+        except FileNotFoundError:
+            last_run_id = None
+            state["run_id"] = None
+            state["target"] = session_state.target
+            state["session"] = {
+                "run_id": None,
+                "target": session_state.target,
+                "authorization_ack": session_state.authorization_ack,
+                "last_user_message": session_state.last_user_message,
+            }
+            notes.append(f"会话中的 run_id 已不存在，已退回仅保留目标上下文：{session_state.run_id}")
+    step_budget = max_steps
+    hard_step_limit = max(max_steps * 3, 24)
 
-    for step_index in range(1, max_steps + 1):
+    step_index = 1
+    while step_index <= step_budget:
         emit_progress(
             progress_callback,
             "thinking",
             step=step_index,
-            max_steps=max_steps,
-            message=f"第 {step_index}/{max_steps} 轮：LLM 正在根据当前上下文判断下一步。",
+            max_steps=step_budget,
+            message=f"第 {step_index} 轮：LLM 正在根据当前证据判断下一步。",
         )
         action = planner.next_action(user_message, state)
+        action = AgentAction(
+            action=action.action,
+            parameters=merge_session_action_parameters(
+                apply_intent_overrides(action.parameters, intent_hints),
+                session_state,
+                intent_hints.to_state(),
+            ),
+            reasoning=augment_reasoning_with_overrides(action.reasoning, intent_hints),
+        )
         trace_item = {
             "action": action.action,
             "parameters": redact_action_parameters(action.parameters),
@@ -98,7 +165,7 @@ def run_agent_conversation(
             progress_callback,
             "action_selected",
             step=step_index,
-            max_steps=max_steps,
+            max_steps=step_budget,
             action=action.action,
             reasoning=action.reasoning,
             parameters=redact_action_parameters(action.parameters),
@@ -117,13 +184,33 @@ def run_agent_conversation(
                 needs_input=True,
                 user_message=str(action.parameters.get("message") or "请补充目标和授权信息。"),
                 action_trace=action_trace,
+                session_state=build_session_state(
+                    config,
+                    session_state,
+                    user_message,
+                    last_run_id,
+                    state,
+                    action_trace,
+                ),
             )
+
+        if action_requires_run(action.action) and not (last_run_id or state.get("run_id")):
+            last_run_id = auto_initialize_run_for_action(
+                action,
+                config,
+                notes,
+                progress_callback=progress_callback,
+                step_index=step_index,
+            )
+            state.update(build_agent_state(config, last_run_id, intent_hints.to_state()))
+            state["last_result"] = session_state.last_result
+            state["completed_actions"] = [*state["completed_actions"], trace_item]
 
         emit_progress(
             progress_callback,
             "action_started",
             step=step_index,
-            max_steps=max_steps,
+            max_steps=step_budget,
             action=action.action,
             message=describe_action_start(action),
         )
@@ -131,13 +218,21 @@ def run_agent_conversation(
             last_run_id = execute_init_run(action, config, notes)
         elif action.action == "import_openapi":
             last_run_id = require_run_id(state, last_run_id)
-            execute_openapi_import(action, config, last_run_id, notes)
+            state["last_result"] = execute_openapi_import(action, config, last_run_id, notes)
         elif action.action == "import_traffic":
             last_run_id = require_run_id(state, last_run_id)
-            execute_traffic_import(action, config, last_run_id, notes)
+            state["last_result"] = execute_traffic_import(action, config, last_run_id, notes)
         elif action.action == "run_tool":
             last_run_id = require_run_id(state, last_run_id)
-            execute_tool_action(action, config, last_run_id, notes)
+            tool_summary = execute_tool_action(
+                action,
+                config,
+                last_run_id,
+                notes,
+                progress_callback=progress_callback,
+                step_index=step_index,
+            )
+            state["last_result"] = tool_summary
         elif action.action == "run_workflow":
             last_run_id = require_run_id(state, last_run_id)
             execute_workflow_action(
@@ -163,6 +258,27 @@ def run_agent_conversation(
                 report_json=str(report_json),
                 message="报告已生成。",
             )
+            emit_progress(
+                progress_callback,
+                "action_finished",
+                step=step_index,
+                max_steps=step_budget,
+                action=action.action,
+                run_id=last_run_id,
+                message="Agent 已根据当前证据生成阶段性结论。",
+            )
+            return AgentConversationResult(
+                run_result=build_agent_result(config, last_run_id, notes),
+                action_trace=action_trace,
+                session_state=build_session_state(
+                    config,
+                    session_state,
+                    user_message,
+                    last_run_id,
+                    state,
+                    action_trace,
+                ),
+            )
         elif action.action == "compare_history":
             last_run_id = require_run_id(state, last_run_id)
             execute_history_compare(config, last_run_id, notes)
@@ -179,12 +295,20 @@ def run_agent_conversation(
                     needs_input=True,
                     user_message=str(action.parameters.get("message") or "还没有可汇总的扫描任务。"),
                     action_trace=action_trace,
+                    session_state=build_session_state(
+                        config,
+                        session_state,
+                        user_message,
+                        last_run_id,
+                        state,
+                        action_trace,
+                    ),
                 )
             emit_progress(
                 progress_callback,
                 "action_finished",
                 step=step_index,
-                max_steps=max_steps,
+                max_steps=step_budget,
                 action=action.action,
                 run_id=last_run_id,
                 message="Agent 已完成本轮任务。",
@@ -192,30 +316,76 @@ def run_agent_conversation(
             return AgentConversationResult(
                 run_result=build_agent_result(config, last_run_id, notes),
                 action_trace=action_trace,
+                session_state=build_session_state(
+                    config,
+                    session_state,
+                    user_message,
+                    last_run_id,
+                    state,
+                    action_trace,
+                ),
             )
 
         if last_run_id is not None:
-            state.update(build_agent_state(config, last_run_id))
+            state.update(build_agent_state(config, last_run_id, intent_hints.to_state()))
         emit_progress(
             progress_callback,
             "action_finished",
             step=step_index,
-            max_steps=max_steps,
+            max_steps=step_budget,
             action=action.action,
             run_id=last_run_id,
             memory=state.get("memory"),
             message=describe_action_finish(action, last_run_id, state),
         )
+        if step_index >= step_budget and should_continue_after_budget(state, action_trace):
+            step_budget = min(step_budget + 4, hard_step_limit)
+            emit_progress(
+                progress_callback,
+                "agent_budget_extended",
+                step=step_index,
+                max_steps=step_budget,
+                message="当前证据还没有形成稳定结论，Agent 自动延长本轮推理预算。",
+            )
+        elif step_index >= step_budget:
+            break
+        step_index += 1
 
     if last_run_id is None:
         return AgentConversationResult(
             needs_input=True,
             user_message="LLM 没有在步数限制内创建扫描任务，请重新说明目标和授权情况。",
             action_trace=action_trace,
+            session_state=build_session_state(
+                config,
+                session_state,
+                user_message,
+                last_run_id,
+                state,
+                action_trace,
+            ),
         )
+    report_markdown, report_json = generate_report_for_run(config, last_run_id)
+    emit_progress(
+        progress_callback,
+        "report_generated",
+        step=step_budget,
+        run_id=last_run_id,
+        report_markdown=str(report_markdown),
+        report_json=str(report_json),
+        message="已达到本轮安全预算，先整理当前证据并生成报告。",
+    )
     return AgentConversationResult(
         run_result=build_agent_result(config, last_run_id, notes),
         action_trace=action_trace,
+        session_state=build_session_state(
+            config,
+            session_state,
+            user_message,
+            last_run_id,
+            state,
+            action_trace,
+        ),
     )
 
 
@@ -234,7 +404,87 @@ def execute_init_run(action: AgentAction, config: AppConfig, notes: list[str]) -
         rate_limit=RateLimit.from_config(config.safety).to_dict(),
     )
     notes.append(f"LLM action init_run created {record.run_id}")
+    spa_url = clean_parameter(action.parameters.get("spa_url"))
+    if spa_url:
+        metadata = load_run(record.run_id, config)
+        store = MemoryStore(Path(str(metadata["db_path"])))
+        store.insert_observation(
+            run_id=record.run_id,
+            source_tool="agent",
+            observation_type="spa_route",
+            value={
+                "original_url": spa_url,
+                "normalized_target": scope.target.normalized,
+                "fragment": spa_url.split("#", 1)[1] if "#" in spa_url else "",
+            },
+            confidence=1.0,
+        )
+        notes.append(f"SPA hash route preserved for browser crawl: {spa_url}")
     return record.run_id
+
+
+def action_requires_run(action_name: str) -> bool:
+    return action_name in {
+        "import_openapi",
+        "import_traffic",
+        "run_tool",
+        "run_workflow",
+        "reflect",
+        "generate_report",
+        "compare_history",
+    }
+
+
+def auto_initialize_run_for_action(
+    action: AgentAction,
+    config: AppConfig,
+    notes: list[str],
+    progress_callback: AgentProgressCallback | None = None,
+    step_index: int | None = None,
+) -> str:
+    target = clean_parameter(action.parameters.get("target"))
+    if not target and isinstance(action.parameters.get("tool_input"), dict):
+        tool_input = action.parameters["tool_input"]
+        target = (
+            clean_parameter(tool_input.get("url"))
+            or clean_parameter(tool_input.get("target"))
+            or clean_parameter(tool_input.get("host"))
+            or clean_parameter(tool_input.get("domain"))
+        )
+    if not target:
+        raise ValueError("LLM 选择了需要 run 的动作，但没有提供目标。")
+    if not bool(action.parameters.get("authorization_ack", False)):
+        raise ValueError("LLM 选择了需要 run 的动作，但未确认授权。")
+    emit_progress(
+        progress_callback,
+        "action_started",
+        step=step_index,
+        action="init_run",
+        message=f"当前动作需要扫描上下文，正在先为目标 {target} 初始化 run。",
+    )
+    run_id = execute_init_run(
+        AgentAction(
+            "init_run",
+            {
+                "target": target,
+                "authorization_ack": True,
+                "spa_url": action.parameters.get("spa_url"),
+            },
+            "执行器根据当前已授权目标自动建立扫描上下文。",
+        ),
+        config,
+        notes,
+    )
+    emit_progress(
+        progress_callback,
+        "action_finished",
+        step=step_index,
+        action="init_run",
+        run_id=run_id,
+        message=f"已自动创建 run。run_id={run_id}。",
+    )
+    notes.append(f"Auto initialized run {run_id} before action {action.action}.")
+    return run_id
 
 
 def execute_openapi_import(
@@ -242,15 +492,32 @@ def execute_openapi_import(
     config: AppConfig,
     run_id: str,
     notes: list[str],
-) -> None:
+) -> dict[str, Any]:
     source = clean_parameter(action.parameters.get("openapi_source"))
     if not source:
         notes.append("LLM chose import_openapi but did not provide openapi_source.")
-        return
+        return {"tool": "import_openapi", "status": "skipped", "message": "openapi_source missing"}
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
-    imported = import_openapi_for_run(store, run_id, source, str(metadata["target"]))
+    try:
+        imported = import_openapi_for_run(store, run_id, source, str(metadata["target"]))
+    except Exception as exc:
+        message = f"OpenAPI import failed for {source}: {exc}"
+        store.insert_observation(
+            run_id=run_id,
+            source_tool="agent_openapi_import",
+            observation_type="openapi_import_failed",
+            value={"source": source, "error": str(exc)},
+            confidence=1.0,
+        )
+        notes.append(message)
+        return {"tool": "import_openapi", "status": "error", "message": message}
     notes.append(f"OpenAPI imported: {imported['endpoints']} endpoints, {imported['parameters']} parameters")
+    return {
+        "tool": "import_openapi",
+        "status": "ok",
+        "counts": {"endpoints": imported["endpoints"], "parameters": imported["parameters"]},
+    }
 
 
 def execute_traffic_import(
@@ -258,20 +525,41 @@ def execute_traffic_import(
     config: AppConfig,
     run_id: str,
     notes: list[str],
-) -> None:
+) -> dict[str, Any]:
     source = clean_parameter(action.parameters.get("traffic_source"))
     if not source:
         notes.append("LLM chose import_traffic but did not provide traffic_source.")
-        return
+        return {"tool": "import_traffic", "status": "skipped", "message": "traffic_source missing"}
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
-    requests = load_traffic_requests(Path(source))
-    imported = persist_imported_requests(store, run_id, requests)
+    try:
+        requests = load_traffic_requests(Path(source))
+        imported = persist_imported_requests(store, run_id, requests)
+    except Exception as exc:
+        message = f"Traffic import failed for {source}: {exc}"
+        store.insert_observation(
+            run_id=run_id,
+            source_tool="agent_traffic_import",
+            observation_type="traffic_import_failed",
+            value={"source": source, "error": str(exc)},
+            confidence=1.0,
+        )
+        notes.append(message)
+        return {"tool": "import_traffic", "status": "error", "message": message}
     notes.append(
         "Traffic imported: "
         f"{imported['requests']} requests, {imported['endpoints']} endpoints, "
         f"{imported['parameters']} parameters"
     )
+    return {
+        "tool": "import_traffic",
+        "status": "ok",
+        "counts": {
+            "requests": imported["requests"],
+            "endpoints": imported["endpoints"],
+            "parameters": imported["parameters"],
+        },
+    }
 
 
 def execute_workflow_action(
@@ -288,6 +576,8 @@ def execute_workflow_action(
     external_tools = bool(action.parameters.get("external_tools", False)) or scan_profile == "full"
     nuclei = bool(action.parameters.get("nuclei", False)) or scan_profile == "full"
     approved_active = scan_profile in {"standard", "full"}
+    spa_url = clean_parameter(action.parameters.get("spa_url"))
+    prefer_browser_crawl = bool(action.parameters.get("prefer_browser_crawl", False))
     state = run_workflow(
         run_id=run_id,
         target=str(metadata["target"]),
@@ -299,6 +589,8 @@ def execute_workflow_action(
             approved_active=approved_active,
             external_tools=external_tools,
             run_nuclei=nuclei,
+            prefer_browser_crawl=prefer_browser_crawl,
+            spa_url=spa_url,
         ),
         resume=True,
         progress_callback=progress_callback,
@@ -312,11 +604,13 @@ def execute_tool_action(
     config: AppConfig,
     run_id: str,
     notes: list[str],
-) -> None:
+    progress_callback: AgentProgressCallback | None = None,
+    step_index: int | None = None,
+) -> dict[str, Any]:
     tool_name = clean_parameter(action.parameters.get("tool_name"))
     if not tool_name:
         notes.append("LLM chose run_tool but did not provide tool_name.")
-        return
+        return {"status": "skipped", "message": "tool_name missing"}
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
     registry = default_registry()
@@ -326,11 +620,22 @@ def execute_tool_action(
     tool_input.setdefault("url", str(metadata["target"]))
     if tool_name in {"safe_scan", "advanced_vuln_scan", "nuclei"}:
         tool_input.setdefault("endpoint_urls", fetch_endpoint_urls(store, run_id))
+    if tool_name == "nuclei":
+        tool_input.setdefault("interactive_mode", True)
+    if tool_name == "asset_discovery":
+        discovery_config = config.asset_discovery
+        tool_input.setdefault("sources", discovery_config.get("sources", []))
+        tool_input.setdefault("max_results", discovery_config.get("max_results", 200))
+        tool_input.setdefault("oneforall_path", discovery_config.get("oneforall_path", ""))
+        tool_input.setdefault("platforms", discovery_config.get("platforms", {}))
+    if tool_name == "business_logic":
+        tool_input.setdefault("endpoints", fetch_replay_endpoints(store, run_id))
     context = ToolCallContext(
         run_id=run_id,
         run_dir=Path(str(metadata["run_dir"])),
         scope=scope,
         approved=True,
+        auth_profiles=load_auth_profiles(config.auth, config.project_root),
     )
     executor = ToolExecutor(
         registry=registry,
@@ -338,10 +643,23 @@ def execute_tool_action(
         risk_policy=RiskPolicy(allow_passive=True, allow_active=True, allow_intrusive=False),
     )
     execution = executor.execute(tool_name, tool_input, context)
+    summary = compress_tool_execution(tool_name, execution.result.to_parsed_json())
+    emit_progress(
+        progress_callback,
+        "agent_tool_finished",
+        step=step_index,
+        action=action.action,
+        tool=tool_name,
+        status=execution.result.status.value,
+        error_type=execution.result.error_type.value if execution.result.error_type else None,
+        summary=summary,
+        message=f"细粒度工具 {tool_name} 执行完成。",
+    )
     notes.append(
         f"LLM action run_tool executed {tool_name}: "
         f"{execution.result.status.value} findings={len(execution.result.output.get('findings', []))}"
     )
+    return summary
 
 
 def execute_reflection_action(
@@ -409,16 +727,21 @@ def generate_report_for_run(config: AppConfig, run_id: str) -> tuple[Path, Path]
     )
 
 
-def build_agent_state(config: AppConfig, run_id: str) -> dict[str, Any]:
+def build_agent_state(
+    config: AppConfig,
+    run_id: str,
+    intent_hints: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
+    safe_context = build_llm_safe_context(store, run_id)
     return {
         "run_id": run_id,
         "target": metadata.get("target"),
         "memory": summarize_run_memory(store, run_id),
-        "llm_safe_context": build_llm_safe_context(store, run_id),
+        "llm_safe_context": safe_context,
         "tool_catalog": build_tool_catalog(default_registry()),
-        "last_result": "action completed",
+        "reasoning_cues": derive_reasoning_cues(safe_context, intent_hints or {}),
     }
 
 
@@ -487,6 +810,134 @@ def build_agent_result(config: AppConfig, run_id: str, notes: list[str]) -> Agen
     )
 
 
+def recover_session_from_message(
+    user_message: str,
+    config: AppConfig,
+    previous: AgentSessionState,
+) -> AgentSessionState:
+    match = RUN_ID_PATTERN.search(user_message)
+    if not match:
+        return previous
+    run_id = match.group(0)
+    try:
+        metadata = load_run(run_id, config)
+    except FileNotFoundError:
+        return previous
+    target = clean_parameter(metadata.get("target")) or previous.target
+    return AgentSessionState(
+        run_id=run_id,
+        target=target,
+        last_result=previous.last_result,
+        action_trace=previous.action_trace,
+        authorization_ack=True,
+        last_user_message=previous.last_user_message,
+    )
+
+
+def build_session_state(
+    config: AppConfig,
+    previous: AgentSessionState,
+    user_message: str,
+    run_id: str | None,
+    state: dict[str, Any],
+    action_trace: list[dict[str, Any]],
+) -> AgentSessionState:
+    target = clean_parameter(state.get("target")) or previous.target
+    action_confirmed_authorization = any(
+        isinstance(item.get("parameters"), dict)
+        and item["parameters"].get("authorization_ack") is True
+        for item in action_trace
+    )
+    if run_id:
+        try:
+            metadata = load_run(run_id, config)
+            target = clean_parameter(metadata.get("target")) or target
+        except FileNotFoundError:
+            run_id = previous.run_id
+    combined_trace = [*previous.action_trace, *action_trace]
+    if len(combined_trace) > 80:
+        combined_trace = combined_trace[-80:]
+    last_result = state.get("last_result")
+    if not isinstance(last_result, dict):
+        last_result = previous.last_result
+    return AgentSessionState(
+        run_id=run_id or previous.run_id,
+        target=target,
+        last_result=last_result,
+        action_trace=combined_trace,
+        authorization_ack=(
+            previous.authorization_ack
+            or bool(infer_user_intent_hints(user_message).authorization_ack)
+            or action_confirmed_authorization
+        ),
+        last_user_message=user_message,
+    )
+
+
+def should_extend_agent_loop(
+    state: dict[str, Any],
+    action_trace: list[dict[str, Any]],
+    step_budget: int,
+    hard_step_limit: int,
+) -> bool:
+    if step_budget >= hard_step_limit:
+        return False
+    if not action_trace:
+        return False
+    recent_actions = [str(item.get("action") or "") for item in action_trace[-4:]]
+    if "generate_report" in recent_actions or "finish" in recent_actions:
+        return False
+    memory = state.get("memory") if isinstance(state.get("memory"), dict) else {}
+    counts = memory.get("counts") if isinstance(memory.get("counts"), dict) else {}
+    endpoints = int(counts.get("endpoints", 0) or 0)
+    findings = int(counts.get("findings", 0) or 0)
+    tool_runs = int(counts.get("tool_runs", 0) or 0)
+    if endpoints == 0 or tool_runs < 3:
+        return True
+    if findings > 0 and "reflect" not in recent_actions:
+        return True
+    ran_safe_scan = any(
+        isinstance(item.get("parameters"), dict)
+        and item["parameters"].get("tool_name") == "safe_scan"
+        for item in action_trace
+    )
+    if findings > 0 and not ran_safe_scan:
+        return True
+    return False
+
+
+def should_continue_after_budget(
+    state: dict[str, Any],
+    action_trace: list[dict[str, Any]],
+) -> bool:
+    """根据证据增量判断是否值得继续让 LLM 推理。"""
+    if not action_trace:
+        return False
+    memory = state.get("memory") if isinstance(state.get("memory"), dict) else {}
+    counts = memory.get("counts") if isinstance(memory.get("counts"), dict) else {}
+    endpoints = int(counts.get("endpoints", 0) or 0)
+    findings = int(counts.get("findings", 0) or 0)
+    tool_runs = int(counts.get("tool_runs", 0) or 0)
+    recent_actions = [str(item.get("action") or "") for item in action_trace[-5:]]
+    recent_tools = [
+        str(item.get("parameters", {}).get("tool_name") or "")
+        for item in action_trace[-5:]
+        if isinstance(item.get("parameters"), dict)
+    ]
+    if "generate_report" in recent_actions or "finish" in recent_actions:
+        return False
+    if tool_runs < 4 or endpoints == 0:
+        return True
+    if findings > 0 and "reflect" not in recent_actions:
+        return True
+    if len(recent_tools) >= 3 and len(set(recent_tools)) == 1:
+        return False
+    last_result = state.get("last_result") if isinstance(state.get("last_result"), dict) else {}
+    if last_result.get("status") in {"error", "skipped"} and recent_actions.count("reflect") == 0:
+        return True
+    return False
+
+
 def require_run_id(state: dict[str, Any], last_run_id: str | None) -> str:
     run_id = last_run_id or state.get("run_id")
     if not run_id:
@@ -501,6 +952,52 @@ def clean_parameter(value: Any) -> str | None:
     if not text or text.lower() in {"null", "none", "-"}:
         return None
     return text
+
+
+def merge_session_action_parameters(
+    parameters: dict[str, Any],
+    session_state: AgentSessionState,
+    intent_state: dict[str, Any],
+) -> dict[str, Any]:
+    merged = dict(parameters)
+    target = clean_parameter(intent_state.get("normalized_target")) or session_state.target
+    current_authorized = bool(intent_state.get("authorization_ack", False))
+    if merged.get("authorization_ack") is not True and (session_state.authorization_ack or current_authorized):
+        merged["authorization_ack"] = True
+    if merged.get("target") in {None, "", "null", "None"} and target:
+        merged["target"] = target
+    if str(merged.get("tool_name") or "") == "asset_discovery":
+        raw_tool_input = merged.get("tool_input")
+        tool_input = dict(raw_tool_input) if isinstance(raw_tool_input, dict) else {}
+        if not any(clean_parameter(tool_input.get(key)) for key in ("domain", "host", "url", "target")) and target:
+            tool_input["target"] = target
+        merged["tool_input"] = tool_input
+    if str(merged.get("tool_name") or "") == "llm_payload_probe":
+        raw_tool_input = merged.get("tool_input")
+        tool_input = dict(raw_tool_input) if isinstance(raw_tool_input, dict) else {}
+        probes = tool_input.get("probes")
+        if isinstance(probes, list):
+            normalized_probes = []
+            for probe in probes:
+                if isinstance(probe, dict):
+                    item = dict(probe)
+                    if not clean_parameter(item.get("url")) and target:
+                        item["url"] = target
+                    normalized_probes.append(item)
+            tool_input["probes"] = normalized_probes
+        elif target and clean_parameter(tool_input.get("payload")):
+            tool_input["probes"] = [
+                {
+                    "url": target,
+                    "method": tool_input.get("method", "GET"),
+                    "parameter": tool_input.get("parameter"),
+                    "payload": tool_input.get("payload"),
+                    "vulnerability_type": tool_input.get("vulnerability_type", "generic"),
+                    "expected_observation": tool_input.get("expected_observation", ""),
+                }
+            ]
+        merged["tool_input"] = tool_input
+    return merged
 
 
 def redact_action_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
@@ -527,6 +1024,36 @@ def fetch_endpoint_urls(store: MemoryStore, run_id: str) -> list[str]:
             WHERE run_id = ?
             ORDER BY id
             LIMIT 500
+            """,
+            (run_id,),
+        )
+    ]
+
+
+def fetch_replay_endpoints(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": row["id"],
+            "method": row["method"],
+            "url": row["url"],
+            "source": row["source"],
+        }
+        for row in fetch_all(
+            store,
+            """
+            SELECT id, method, url, source
+            FROM endpoints
+            WHERE run_id = ? AND method IN ('GET', 'HEAD', 'OPTIONS')
+            ORDER BY
+                CASE
+                    WHEN lower(url) LIKE '%api%' THEN 0
+                    WHEN lower(url) LIKE '%student%' THEN 1
+                    WHEN lower(url) LIKE '%teacher%' THEN 2
+                    WHEN lower(url) LIKE '%login%' THEN 3
+                    ELSE 4
+                END,
+                id
+            LIMIT 100
             """,
             (run_id,),
         )
@@ -567,7 +1094,8 @@ def describe_action_start(action: AgentAction) -> str:
         profile = action.parameters.get("scan_profile") or "standard"
         external = bool(action.parameters.get("external_tools", False)) or str(profile).lower() == "full"
         nuclei = bool(action.parameters.get("nuclei", False)) or str(profile).lower() == "full"
-        return f"正在运行 {profile} 工作流，external_tools={external}, nuclei={nuclei}。"
+        browser = bool(action.parameters.get("prefer_browser_crawl", False))
+        return f"正在运行 {profile} 工作流，external_tools={external}, nuclei={nuclei}, browser_crawl={browser}。"
     if action.action == "run_tool":
         tool = clean_parameter(action.parameters.get("tool_name")) or "-"
         return f"正在调用工具 {tool}。"
@@ -592,6 +1120,54 @@ def describe_action_finish(
             f"findings={counts.get('findings', 0)}, tool_runs={counts.get('tool_runs', 0)}。"
         )
     return f"动作 {action.action} 完成。run_id={run_id or '-'}。"
+
+
+def augment_reasoning_with_overrides(reasoning: str, hints: Any) -> str:
+    text = reasoning.strip()
+    if not text:
+        if hints.wants_vulnerability_hunt and not hints.wants_lightweight_scan:
+            return "用户目标是漏洞挖掘，本轮将根据已有证据选择最合适的下一步验证动作。"
+        return "根据当前证据选择下一步动作。"
+    if looks_mostly_ascii(text):
+        return translate_common_reasoning(text)
+    return text
+
+
+def looks_mostly_ascii(value: str) -> bool:
+    if not value:
+        return False
+    ascii_count = sum(1 for char in value if ord(char) < 128 and char.isalpha())
+    chinese_count = sum(1 for char in value if "\u4e00" <= char <= "\u9fff")
+    return ascii_count > chinese_count * 2 and ascii_count > 10
+
+
+def translate_common_reasoning(value: str) -> str:
+    lowered = value.lower()
+    if "web_probe" in lowered or "http status" in lowered or "headers" in lowered:
+        return "需要先获取目标的 HTTP 状态、标题、响应头和服务指纹，作为后续漏洞验证的基础证据。"
+    if "site_crawl" in lowered or "extract links" in lowered or "forms" in lowered:
+        return "目标已确认可访问，下一步应通过静态爬取提取链接、表单、脚本和参数，扩大攻击面。"
+    if "playwright" in lowered or "headless" in lowered or "dynamic" in lowered:
+        return "静态爬取可能遗漏动态渲染内容，尝试浏览器爬取以发现前端路由、接口调用和隐藏入口。"
+    if "swagger" in lowered or "openapi" in lowered:
+        return "检查是否暴露 Swagger/OpenAPI 文档，以便发现接口结构和可测试参数。"
+    if "robots" in lowered:
+        return "浏览器爬取受限或攻击面不足，改为读取 robots.txt 寻找隐藏路径和爬虫禁止目录。"
+    if "sitemap" in lowered:
+        return "继续读取 sitemap.xml，补充公开页面和路径清单。"
+    if "katana" in lowered:
+        return "现有端点仍不足，使用外部爬虫扩展页面和接口攻击面。"
+    if "safe_scan" in lowered:
+        return "攻击面已经建立，先执行低风险配置检查，验证常见暴露和安全头问题。"
+    if "advanced_vuln" in lowered or "ssrf" in lowered or "cors" in lowered:
+        return "已有端点和参数线索，进入低风险漏洞验证，覆盖 SSRF、CORS、上传、JWT、GraphQL 等方向。"
+    if "nuclei" in lowered:
+        return "尝试使用 nuclei 对少量高价值目标进行模板验证；若运行过慢，应降级为精确模板或报告限制。"
+    if "dirsearch" in lowered or "directory" in lowered:
+        return "常规扫描结果有限，改用目录探测寻找隐藏路径、管理入口、备份文件或框架特征文件。"
+    if "report" in lowered or "finish" in lowered:
+        return "当前证据已足够形成阶段性结论，生成报告并给出后续深入方向。"
+    return "模型返回了英文理由，已按当前上下文转为保守中文说明：根据已有证据选择下一步验证动作。"
 
 
 def import_openapi_for_run(

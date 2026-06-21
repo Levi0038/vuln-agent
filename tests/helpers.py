@@ -1,5 +1,6 @@
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 
 class ReconHandler(BaseHTTPRequestHandler):
@@ -84,6 +85,15 @@ class ReconHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.end_headers()
             self.wfile.write(b"cors")
+            return
+        if self.path.startswith("/reflect"):
+            parsed = urlparse(self.path)
+            params = parse_qs(parsed.query)
+            value = params.get("locale", [""])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(f"<html><body>{value}</body></html>".encode("utf-8"))
             return
         if self.path == "/robots.txt":
             self.send_response(200)

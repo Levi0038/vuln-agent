@@ -32,6 +32,7 @@ def test_default_registry_lists_stage3_tools() -> None:
     assert registry.names() == [
         "active_scope_check",
         "advanced_vuln_scan",
+        "asset_discovery",
         "business_logic",
         "ctf_dirsearch",
         "ctf_fscan",
@@ -43,6 +44,7 @@ def test_default_registry_lists_stage3_tools() -> None:
         "echo_discovery",
         "failing_tool",
         "katana",
+        "llm_payload_probe",
         "nmap",
         "nuclei",
         "pd_httpx",

@@ -6,6 +6,8 @@ from vuln_agent.llm.client import (
     LLMConfigError,
     api_key_display_value,
     create_llm_client,
+    normalize_messages,
+    normalize_model_name,
     redact_secret_like_value,
 )
 
@@ -28,6 +30,26 @@ def test_create_llm_client_uses_configured_api_key() -> None:
     )
 
     assert client is not None
+    assert hasattr(client, "responses")
+
+
+def test_normalize_model_name_removes_terminal_color_fragment() -> None:
+    assert normalize_model_name("deepseek-v4-pro[1m]") == "deepseek-v4-pro"
+    assert normalize_model_name("\x1b[1mdeepseek-chat\x1b[0m") == "deepseek-chat"
+
+
+def test_normalize_messages_supports_responses_style_input() -> None:
+    messages = normalize_messages(
+        [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "hello"},
+        ]
+    )
+
+    assert messages == [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "hello"},
+    ]
 
 
 def test_secret_like_values_are_redacted_for_display() -> None:

@@ -82,9 +82,7 @@ class NmapTool(BaseTool):
                 scheme = parsed.scheme
         if not target:
             raise ValueError("target, host, or url is required.")
-        ports = str(raw_input.get("ports", "80,443")).strip()
-        if not ports:
-            ports = "80,443"
+        ports = normalize_nmap_ports(raw_input.get("ports", "80,443"))
         normalized_target = target.lower().rstrip(".")
         return {"target": normalized_target, "ports": ports, "url": f"{scheme}://{normalized_target}"}
 
@@ -97,12 +95,11 @@ class NmapTool(BaseTool):
             executable,
             "-sV",
             "-Pn",
-            "-p",
-            tool_input["ports"],
             "-oX",
             "-",
             tool_input["target"],
         ]
+        command[3:3] = nmap_port_args(tool_input["ports"])
         completed = run_command(command, self.spec.timeout_seconds)
         if completed.returncode != 0:
             return ToolResult.error(
@@ -125,6 +122,30 @@ class NmapTool(BaseTool):
 
 def find_executable(name: str) -> str | None:
     return shutil.which(name)
+
+
+def normalize_nmap_ports(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "80,443"
+    normalized = raw.replace("_", "-").replace(" ", "")
+    aliases = {
+        "top1000": "top-1000",
+        "top-1000": "top-1000",
+        "topports1000": "top-1000",
+        "default": "80,443",
+        "web": "80,443,8080,8443",
+        "common": "top-1000",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def nmap_port_args(ports: str) -> list[str]:
+    if ports.startswith("top-"):
+        count = ports.removeprefix("top-")
+        if count.isdigit():
+            return ["--top-ports", count]
+    return ["-p", ports]
 
 
 def find_pd_httpx() -> str | None:

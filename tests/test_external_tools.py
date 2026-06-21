@@ -96,6 +96,25 @@ def test_nmap_parses_xml_and_persists_open_ports(tmp_path: Path, monkeypatch) ->
     assert json.loads(observation["value_json"])["product"] == "nginx"
 
 
+def test_nmap_normalizes_llm_top_ports_alias(tmp_path: Path, monkeypatch) -> None:
+    _, _, context, executor = make_context(tmp_path)
+    captured = {}
+    monkeypatch.setattr(external, "find_executable", lambda name: "nmap")
+
+    def fake_run_command(command, timeout):
+        captured["command"] = command
+        return subprocess.CompletedProcess(command, 0, "<nmaprun></nmaprun>", "")
+
+    monkeypatch.setattr(external, "run_command", fake_run_command)
+
+    execution = executor.execute("nmap", {"url": "https://example.com", "ports": "top-1000"}, context)
+
+    assert execution.result.status == ToolStatus.OK
+    assert "--top-ports" in captured["command"]
+    assert "1000" in captured["command"]
+    assert "-p" not in captured["command"]
+
+
 def test_external_tools_report_missing_binary(tmp_path: Path, monkeypatch) -> None:
     _, _, context, executor = make_context(tmp_path)
     monkeypatch.setattr(external, "find_pd_httpx", lambda: None)
