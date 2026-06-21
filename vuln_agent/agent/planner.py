@@ -51,7 +51,9 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
 - init_run：创建一次扫描 run。必须已经确认授权。
 - import_openapi：导入 OpenAPI/Swagger 文档。
 - import_traffic：导入 Burp XML、HAR 或原始 HTTP 请求，用于后续请求重放和业务漏洞检测；当用户提到 Burp、HAR、抓包、请求文件、重放请求时优先使用。
+- run_tool：调用一个细粒度工具。你必须根据安全上下文、工具结果和 false_positive_memory 选择工具，而不是机械运行所有工具。
 - run_workflow：运行 LangGraph 工作流，内部会调用 recon/crawl/surface/safe_scan/business_scan/nuclei 等工具。
+- reflect：基于最近工具结果生成“假设 -> 验证 -> 反思 -> 调整”的下一步策略，并记录到记忆。
 - generate_report：根据 run.db 生成 Markdown/JSON 报告。
 - compare_history：与历史同目标扫描做 finding 对比。
 - finish：结束本轮任务，解释结果。
@@ -60,12 +62,14 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
 - 没有明确授权表达，不能 init_run，必须 ask_user。
 - 不要打开破坏性测试。allow_unsafe_methods 必须保持 false。
 - 你可以启用 external_tools 或 nuclei，但只在用户说“完整、深入、外部工具、nuclei”等意图时启用。
-- 如果已有 run_id 和足够结果，优先 generate_report 或 finish，而不是重复扫描。
+- 如果已有 run_id 和足够结果，优先 reflect、generate_report 或 finish，而不是重复扫描。
+- 对每个重要 finding，要提出可验证假设、复现步骤和下一步验证工具。
+- 如果 false_positive_memory 中已有类似证据，降低优先级或换一种验证方式。
 - 如果工具失败，要根据记忆决定是否继续、降级或在报告中说明限制。
 
 输出 JSON：
 {
-  "action": "ask_user|init_run|import_openapi|import_traffic|run_workflow|generate_report|compare_history|finish",
+  "action": "ask_user|init_run|import_openapi|import_traffic|run_tool|run_workflow|reflect|generate_report|compare_history|finish",
   "parameters": {
     "target": "URL/domain/IP 或 null",
     "authorization_ack": true/false,
@@ -74,6 +78,8 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
     "nuclei": true/false,
     "openapi_source": "路径/URL 或 null",
     "traffic_source": "Burp XML/HAR/原始 HTTP 请求文件路径或 null",
+    "tool_name": "工具名或 null",
+    "tool_input": {"url": "目标 URL 等工具入参"},
     "generate_report": true/false,
     "compare_history": true/false,
     "allow_unsafe_methods": false,
@@ -138,7 +144,9 @@ class AgentAction:
             "init_run",
             "import_openapi",
             "import_traffic",
+            "run_tool",
             "run_workflow",
+            "reflect",
             "generate_report",
             "compare_history",
             "finish",
@@ -203,6 +211,30 @@ class ConversationPlanner:
         output_text = str(getattr(response, "output_text", "")).strip()
         self.messages.append({"role": "assistant", "content": output_text})
         return parse_action_json(output_text)
+
+    def reflect(self, user_message: str, state: dict[str, Any]) -> dict[str, Any]:
+        prompt = {
+            "task": "基于当前安全上下文进行反思：提出可验证假设、下一步验证策略、误报规避策略。",
+            "user_message": user_message,
+            "agent_state": state,
+        }
+        messages = [
+            {"role": "system", "content": ACTION_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(prompt, ensure_ascii=False, indent=2)},
+        ]
+        try:
+            response = self.client.responses.create(
+                model=self.model,
+                input=messages,
+                max_output_tokens=1200,
+            )
+        except OpenAIError as exc:
+            raise LLMConfigError(f"LLM reflection failed: {exc}") from exc
+        output_text = str(getattr(response, "output_text", "")).strip()
+        data = json.loads(extract_json_object(output_text))
+        if not isinstance(data, dict):
+            raise ValueError("LLM reflection must return a JSON object.")
+        return data
 
 
 def parse_intent_json(output_text: str) -> AgentIntent:

@@ -144,6 +144,13 @@ def render_findings(lines: list[str], report: dict[str, Any]) -> None:
         )
         for step in finding.get("reproduction", []):
             lines.append(f"1. {step}")
+        hypothesis = finding.get("llm_hypothesis")
+        if isinstance(hypothesis, dict):
+            lines.extend(["", "#### LLM 验证假设", ""])
+            lines.append(hypothesis.get("hypothesis", "-"))
+            lines.extend(["", "#### LLM 建议验证步骤", ""])
+            for step in hypothesis.get("verification_steps", []):
+                lines.append(f"1. {step}")
         lines.extend(
             [
                 "",

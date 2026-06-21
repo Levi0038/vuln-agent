@@ -106,6 +106,11 @@ runs/<run_id>/
 
 - LLM 驱动的自然语言任务理解。
 - LLM 多步推理 action loop：`init_run`、`import_openapi`、`run_workflow`、`generate_report`、`compare_history`、`finish` 等动作由 LLM 根据记忆状态选择。
+- LLM 证据闭环：每轮会把工具结果、攻击面、finding、误报反馈压缩成安全上下文，供 LLM 判断下一步。
+- LLM 细粒度工具调用：除大工作流外，LLM 可以直接选择 `run_tool` 调用单个工具，例如 `advanced_vuln_scan`。
+- LLM 反思机制：支持 `reflect` 动作，形成“假设 -> 验证 -> 反思 -> 调整”的策略记忆。
+- Finding 假设生成：报告中会为 finding 附带可验证假设和复核步骤；LLM reflection 返回的 `finding_hypotheses` 会优先使用。
+- 误报反馈记忆：`false_positive` 反馈会进入后续 LLM 安全上下文，用于降低类似证据的优先级。
 - 授权确认门控。
 - 目标 URL / 域名 / IP 归一化。
 - SQLite 记忆库。
@@ -118,6 +123,7 @@ runs/<run_id>/
 - Burp XML、HAR、原始 HTTP 请求导入，并保存为可重放请求模板。
 - 攻击面建模。
 - 低风险漏洞检测：暴露文件、Swagger 暴露、目录遍历索引、debug 页面、CORS、open redirect、JS 敏感信息等。
+- 高级低风险漏洞检测：SSRF sink、文件上传面、SQLi 报错、XSS 反射、GraphQL introspection、JWT 安全信号、深度 CORS、Host Header、缓存投毒、重定向链、敏感 OpenAPI/API 路由。
 - nuclei 自动指纹选模板。
 - 登录态业务检测：Cookie/Header、登录脚本、双账号差异比较、请求重放、token 自动替换、IDOR、水平/垂直越权、未授权 API、Mass Assignment、敏感信息泄露。
 - 插件化工具系统：通过 Python 插件扩展工具注册表，并继续走统一的安全门控、调用和落库链路。
@@ -210,6 +216,7 @@ python -m vuln_agent recon <run_id>
 python -m vuln_agent crawl <run_id>
 python -m vuln_agent surface <run_id>
 python -m vuln_agent safe-scan <run_id> --approved
+python -m vuln_agent tool-run <run_id> advanced_vuln_scan "{\"url\":\"https://example.com\"}" --approved
 python -m vuln_agent nuclei-scan <run_id> --approved
 python -m vuln_agent business-scan <run_id> --approved
 python -m vuln_agent openapi-import <run_id> ./openapi.yaml
@@ -233,7 +240,7 @@ python -m vuln_agent tools
 
 ## 插件化工具
 
-插件是普通 Python 文件，可以暴露 `register_tools(registry)` 或 `get_tools()`：
+插件是普通 Python 文件，可以暴露 `register_tools(registry)` 或 `get_tools()`。项目会自动加载内置 `plugins/` 目录，也可以通过 `VULN_AGENT_PLUGIN_PATH` 增加自己的插件目录：
 
 ```python
 from vuln_agent.safety import RiskLevel
@@ -265,6 +272,13 @@ python vuln-agent.py tools
 
 插件工具会和内置工具一样经过风险策略、授权检查、错误隔离和结构化落库。插件加载失败不会中断内置工具，`tools` 命令会显示插件加载错误。
 
+项目内置了 `plugins/ctf_tools_plugin.py`，用于集成 `D:\ctf\tools` 中适合自动化的工具：
+
+- `ctf_tools_inventory`：只读盘点本地重要工具。
+- `ctf_nuclei`：调用 `D:\ctf\tools\pentest testing\nuclei.exe`，使用低速率 JSONL 输出并复用统一 finding 解析。
+
+AWVS、提权、逆向、取证等工具不会默认自动运行；它们需要人工确认具体场景后再扩展插件。
+
 ## 测试
 
 ```bash
@@ -277,3 +291,5 @@ python -m pytest -q
 - 请求模板重放与 token 自动替换。
 - IDOR 与 Mass Assignment 检测。
 - 插件工具注册、列出、调用和落库。
+- LLM `run_tool` / `reflect` 推理闭环。
+- 高级低风险漏洞检测模块。

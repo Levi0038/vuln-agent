@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from vuln_agent.safety import RiskLevel
 from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolResult, ToolSpec
+from vuln_agent.tools.advanced_vuln import AdvancedVulnScanTool
 from vuln_agent.tools.business_logic import BusinessLogicTool
 from vuln_agent.tools.crawl import KatanaTool, PlaywrightCrawlerTool, SiteCrawlTool, SwaggerProbeTool
 from vuln_agent.tools.external import NmapTool, ProjectDiscoveryHttpxTool
@@ -129,6 +131,8 @@ def default_registry() -> ToolRegistry:
     registry.register(NmapTool())
     registry.register(NucleiTool())
     registry.register(SafeScanTool())
+    registry.register(AdvancedVulnScanTool())
     registry.register(BusinessLogicTool())
-    load_plugin_tools(registry)
+    bundled_plugins = Path(__file__).resolve().parents[2] / "plugins"
+    load_plugin_tools(registry, [bundled_plugins])
     return registry

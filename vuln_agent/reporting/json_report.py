@@ -122,6 +122,7 @@ def write_json_report(report_data: dict[str, Any], path: Path) -> Path:
 
 
 def fetch_findings(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:
+    hypotheses = fetch_finding_hypotheses(store, run_id)
     rows = fetch_all(
         store,
         """
@@ -146,7 +147,29 @@ def fetch_findings(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:
         row["evidence"] = load_json_object(row.pop("evidence_json", "{}"))
         row["reproduction"] = build_reproduction(row)
         row["remediation"] = suggest_remediation(row)
+        if row["id"] in hypotheses:
+            row["llm_hypothesis"] = hypotheses[row["id"]]
     return rows
+
+
+def fetch_finding_hypotheses(store: MemoryStore, run_id: str) -> dict[int, dict[str, Any]]:
+    rows = fetch_all(
+        store,
+        """
+        SELECT value_json
+        FROM observations
+        WHERE run_id = ? AND type = 'finding_hypothesis'
+        ORDER BY id DESC
+        """,
+        (run_id,),
+    )
+    hypotheses: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        value = load_json_object(row.get("value_json"))
+        finding_id = value.get("finding_id")
+        if isinstance(finding_id, int) and finding_id not in hypotheses:
+            hypotheses[finding_id] = value
+    return hypotheses
 
 
 def fetch_tool_runs(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:

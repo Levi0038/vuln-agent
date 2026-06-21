@@ -37,11 +37,19 @@ def collect_plugin_paths(plugin_paths: Iterable[str | Path] | None = None) -> li
     if env_value:
         raw_paths.extend(Path(item) for item in env_value.split(os.pathsep) if item)
     files = []
+    seen: set[Path] = set()
     for path in raw_paths:
         if path.is_file() and path.suffix == ".py":
-            files.append(path)
+            resolved = path.resolve()
+            if resolved not in seen:
+                files.append(path)
+                seen.add(resolved)
         elif path.is_dir():
-            files.extend(sorted(item for item in path.glob("*.py") if item.name != "__init__.py"))
+            for item in sorted(item for item in path.glob("*.py") if item.name != "__init__.py"):
+                resolved = item.resolve()
+                if resolved not in seen:
+                    files.append(item)
+                    seen.add(resolved)
     return files
 
 

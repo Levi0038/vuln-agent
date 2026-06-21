@@ -6,6 +6,12 @@ from typing import Any
 
 from vuln_agent.agent.planner import AgentAction, ConversationPlanner
 from vuln_agent.analysis.history import compare_runs, find_latest_baseline_run
+from vuln_agent.analysis.llm_reasoning import (
+    build_llm_safe_context,
+    build_tool_catalog,
+    persist_llm_finding_hypotheses,
+    persist_reflection_finding_hypotheses,
+)
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
 from vuln_agent.analysis.traffic_import import load_traffic_requests, persist_imported_requests
 from vuln_agent.config import AppConfig
@@ -14,6 +20,7 @@ from vuln_agent.memory import MemoryStore
 from vuln_agent.reporting import build_report_data, write_json_report, write_markdown_report
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, build_scope
+from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
 
 
 @dataclass(frozen=True)
@@ -54,7 +61,9 @@ def run_agent_conversation(
             "init_run",
             "import_openapi",
             "import_traffic",
+            "run_tool",
             "run_workflow",
+            "reflect",
             "generate_report",
             "compare_history",
             "finish",
@@ -89,9 +98,15 @@ def run_agent_conversation(
         elif action.action == "import_traffic":
             last_run_id = require_run_id(state, last_run_id)
             execute_traffic_import(action, config, last_run_id, notes)
+        elif action.action == "run_tool":
+            last_run_id = require_run_id(state, last_run_id)
+            execute_tool_action(action, config, last_run_id, notes)
         elif action.action == "run_workflow":
             last_run_id = require_run_id(state, last_run_id)
             execute_workflow_action(action, config, last_run_id, notes)
+        elif action.action == "reflect":
+            last_run_id = require_run_id(state, last_run_id)
+            execute_reflection_action(planner, user_message, state, config, last_run_id, notes)
         elif action.action == "generate_report":
             last_run_id = require_run_id(state, last_run_id)
             generate_report_for_run(config, last_run_id)
@@ -211,6 +226,78 @@ def execute_workflow_action(
         notes.append(f"Workflow entered error recovery: {state.error.get('message')}")
 
 
+def execute_tool_action(
+    action: AgentAction,
+    config: AppConfig,
+    run_id: str,
+    notes: list[str],
+) -> None:
+    tool_name = clean_parameter(action.parameters.get("tool_name"))
+    if not tool_name:
+        notes.append("LLM chose run_tool but did not provide tool_name.")
+        return
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    registry = default_registry()
+    scope = build_scope(str(metadata["target"]), config.safety)
+    raw_tool_input = action.parameters.get("tool_input")
+    tool_input = raw_tool_input if isinstance(raw_tool_input, dict) else {}
+    tool_input.setdefault("url", str(metadata["target"]))
+    if tool_name in {"safe_scan", "advanced_vuln_scan", "nuclei"}:
+        tool_input.setdefault("endpoint_urls", fetch_endpoint_urls(store, run_id))
+    context = ToolCallContext(
+        run_id=run_id,
+        run_dir=Path(str(metadata["run_dir"])),
+        scope=scope,
+        approved=True,
+    )
+    executor = ToolExecutor(
+        registry=registry,
+        store=store,
+        risk_policy=RiskPolicy(allow_passive=True, allow_active=True, allow_intrusive=False),
+    )
+    execution = executor.execute(tool_name, tool_input, context)
+    notes.append(
+        f"LLM action run_tool executed {tool_name}: "
+        f"{execution.result.status.value} findings={len(execution.result.output.get('findings', []))}"
+    )
+
+
+def execute_reflection_action(
+    planner: ConversationPlanner,
+    user_message: str,
+    state: dict[str, Any],
+    config: AppConfig,
+    run_id: str,
+    notes: list[str],
+) -> None:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    reflection = {}
+    if hasattr(planner, "reflect"):
+        reflection = planner.reflect(user_message, state)
+    if not isinstance(reflection, dict):
+        reflection = {}
+    llm_hypothesis_count = persist_reflection_finding_hypotheses(store, run_id, reflection)
+    hypothesis_count = persist_llm_finding_hypotheses(store, run_id)
+    store.insert_observation(
+        run_id=run_id,
+        source_tool="agent_reasoning",
+        observation_type="llm_reflection",
+        value={
+            "reflection": reflection,
+            "llm_finding_hypotheses_recorded": llm_hypothesis_count,
+            "finding_hypotheses_recorded": hypothesis_count,
+            "strategy": reflection.get("parameters", {}).get("message") if isinstance(reflection.get("parameters"), dict) else reflection.get("reasoning"),
+        },
+        confidence=0.8,
+    )
+    notes.append(
+        f"LLM reflection recorded with {llm_hypothesis_count} LLM hypotheses "
+        f"and {hypothesis_count} fallback finding hypotheses."
+    )
+
+
 def execute_history_compare(config: AppConfig, run_id: str, notes: list[str]) -> None:
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
@@ -232,6 +319,7 @@ def execute_history_compare(config: AppConfig, run_id: str, notes: list[str]) ->
 def generate_report_for_run(config: AppConfig, run_id: str) -> tuple[Path, Path]:
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
+    persist_llm_finding_hypotheses(store, run_id)
     report_data = build_report_data(store, run_id, metadata)
     run_dir = Path(str(metadata["run_dir"]))
     return (
@@ -247,6 +335,8 @@ def build_agent_state(config: AppConfig, run_id: str) -> dict[str, Any]:
         "run_id": run_id,
         "target": metadata.get("target"),
         "memory": summarize_run_memory(store, run_id),
+        "llm_safe_context": build_llm_safe_context(store, run_id),
+        "tool_catalog": build_tool_catalog(default_registry()),
         "last_result": "action completed",
     }
 
@@ -343,6 +433,23 @@ def redact_action_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
 def fetch_all(store: MemoryStore, query: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
     with store.connect() as connection:
         return [dict(row) for row in connection.execute(query, params).fetchall()]
+
+
+def fetch_endpoint_urls(store: MemoryStore, run_id: str) -> list[str]:
+    return [
+        str(row["url"])
+        for row in fetch_all(
+            store,
+            """
+            SELECT DISTINCT url
+            FROM endpoints
+            WHERE run_id = ?
+            ORDER BY id
+            LIMIT 500
+            """,
+            (run_id,),
+        )
+    ]
 
 
 def import_openapi_for_run(

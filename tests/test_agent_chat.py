@@ -8,15 +8,25 @@ from vuln_agent.cli import app
 
 
 class FakePlanner:
-    def __init__(self, actions: list[AgentAction]) -> None:
+    def __init__(self, actions: list[AgentAction], reflection: dict[str, object] | None = None) -> None:
         self.actions = list(actions)
         self.messages: list[dict[str, object]] = []
+        self.reflection = reflection or {
+            "hypotheses": [],
+            "next_strategy": "finish",
+            "false_positive_adjustments": [],
+        }
+        self.reflection_states: list[dict[str, object]] = []
 
     def next_action(self, user_message: str, state: dict[str, object]) -> AgentAction:
         self.messages.append({"message": user_message, "state": state})
         if not self.actions:
             return AgentAction("finish", {"message": "done"}, "测试默认结束")
         return self.actions.pop(0)
+
+    def reflect(self, user_message: str, state: dict[str, object]) -> dict[str, object]:
+        self.reflection_states.append(state)
+        return self.reflection
 
 
 def test_parse_intent_json_requires_authorization_when_missing() -> None:
@@ -131,3 +141,66 @@ def test_agent_command_asks_for_authorization_before_scanning(tmp_path: Path, mo
     assert result.exit_code == 0
     assert "请先确认授权" in result.output
     assert not (tmp_path / "runs").exists()
+
+
+def test_agent_can_run_fine_grained_tool_and_record_reflection(tmp_path: Path, monkeypatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+        encoding="utf-8",
+    )
+    fake_planner = FakePlanner(
+        [
+            AgentAction(
+                "init_run",
+                {"target": "https://example.com", "authorization_ack": True},
+                "用户确认授权，创建 run。",
+            ),
+            AgentAction(
+                "run_tool",
+                {"tool_name": "echo_discovery", "tool_input": {"host": "example.com", "scheme": "https"}},
+                "根据证据上下文先调用细粒度发现工具。",
+            ),
+            AgentAction(
+                "reflect",
+                {"message": "反思刚才的工具结果。"},
+                "形成假设并调整下一步。",
+            ),
+            AgentAction("generate_report", {}, "生成报告。"),
+            AgentAction("finish", {"message": "完成"}, "结束。"),
+        ],
+        reflection={
+            "hypotheses": [{"target": "https://example.com", "risk": "surface expansion"}],
+            "next_strategy": "run advanced_vuln_scan on discovered endpoints",
+            "false_positive_adjustments": ["avoid repeated informational-only findings"],
+        },
+    )
+    monkeypatch.setattr("vuln_agent.cli.create_conversation_planner", lambda _: fake_planner)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "我确认有授权，请测试 https://example.com",
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    run_dirs = list((tmp_path / "runs").glob("*"))
+    assert result.exit_code == 0
+    assert len(run_dirs) == 1
+    assert fake_planner.reflection_states
+    assert "llm_safe_context" in fake_planner.reflection_states[0]
+    assert "tool_catalog" in fake_planner.reflection_states[0]
+    import sqlite3
+
+    with sqlite3.connect(run_dirs[0] / "run.db") as connection:
+        observation_count = connection.execute(
+            "SELECT COUNT(*) FROM observations WHERE type = 'llm_reflection'"
+        ).fetchone()[0]
+        tool_count = connection.execute(
+            "SELECT COUNT(*) FROM tool_runs WHERE tool_name = 'echo_discovery'"
+        ).fetchone()[0]
+    assert observation_count == 1
+    assert tool_count == 1

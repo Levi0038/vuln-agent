@@ -124,7 +124,8 @@ def safe_scan_node(state: WorkflowState) -> dict[str, Any]:
         return persist_skip(state, "safe_scan", "active scan approval missing")
     endpoint_urls = fetch_endpoint_urls(state.store, state.run_id)
     tool_inputs: list[tuple[str, dict[str, Any]]] = [
-        ("safe_scan", {"url": state.target, "endpoint_urls": endpoint_urls})
+        ("safe_scan", {"url": state.target, "endpoint_urls": endpoint_urls}),
+        ("advanced_vuln_scan", {"url": state.target, "endpoint_urls": endpoint_urls}),
     ]
     if state.options.run_nuclei:
         nuclei_config = state.config.nuclei
