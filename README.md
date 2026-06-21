@@ -276,8 +276,12 @@ python vuln-agent.py tools
 
 - `ctf_tools_inventory`：只读盘点本地重要工具。
 - `ctf_nuclei`：调用 `D:\ctf\tools\pentest testing\nuclei.exe`，使用低速率 JSONL 输出并复用统一 finding 解析。
+- `ctf_httpx`：调用 `D:\ctf\tools\web\projectdiscovery\httpx\pd-httpx.exe` 或 `httpx.exe`，进行 HTTP 指纹探测。
+- `ctf_katana`：调用 `D:\ctf\tools\web\projectdiscovery\katana\katana.exe`，进行 scoped crawling。
+- `ctf_dirsearch`：调用 `D:\ctf\tools\web\dirsearch-master\dirsearch.py`，使用保守线程和 JSON 报告解析目录/敏感路径。
+- `ctf_fscan`：调用 `D:\ctf\tools\pentest testing\fscan`，用于受控主机/服务识别；若本机二进制不可执行，会结构化记录失败。
 
-AWVS、提权、逆向、取证等工具不会默认自动运行；它们需要人工确认具体场景后再扩展插件。
+`BurpSuite`、`AWVS`、`AntSword`、`ShiroAttack`、`ysoserial`、`CS`、`Supershell`、代理隧道、提权、逆向、取证等工具不会默认自动运行；它们只进入 inventory 或需要人工确认具体场景后再扩展插件。
 
 ## 测试
 
