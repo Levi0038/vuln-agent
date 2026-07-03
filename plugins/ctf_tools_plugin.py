@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from vuln_agent.analysis.nuclei_parser import parse_nuclei_jsonl
 from vuln_agent.safety import RiskLevel
-from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolErrorType, ToolResult, ToolSpec
+from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolErrorType, ToolResult, ToolSpec, ToolStatus
 from vuln_agent.tools.crawl import parse_katana_jsonl
 from vuln_agent.tools.external import parse_httpx_jsonl
 
@@ -64,9 +64,29 @@ class CtfNucleiTool(BaseTool):
             "severity": [str(item) for item in raw_input.get("severity", ["low", "medium", "high", "critical"])],
             "rate_limit": int(raw_input.get("rate_limit", 2)),
             "templates": [str(item) for item in raw_input.get("templates", [])],
+            "interactive_mode": bool(raw_input.get("interactive_mode", False)),
         }
 
     def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
+        if tool_input["interactive_mode"] and not tool_input["templates"]:
+            return ToolResult(
+                status=ToolStatus.SKIPPED,
+                error_type=ToolErrorType.PERMISSION_DENIED,
+                message="ctf_nuclei deferred: interactive mode requires explicit nuclei templates to avoid slow broad scans.",
+                output={
+                    "observations": [
+                        {
+                            "type": "ctf_nuclei_deferred",
+                            "value": {
+                                "reason": "interactive_without_templates",
+                                "url": tool_input["url"],
+                                "suggestion": "选择少量精确模板，或改用 llm_payload_probe/safe_scan 做定向验证。",
+                            },
+                            "confidence": 1.0,
+                        }
+                    ]
+                },
+            )
         nuclei = find_local_nuclei()
         if nuclei is None:
             return ToolResult.error(ToolErrorType.TOOL_MISSING, "D:/ctf/tools nuclei.exe not found.")
@@ -83,14 +103,39 @@ class CtfNucleiTool(BaseTool):
             command.extend(["-severity", ",".join(tool_input["severity"])])
         for template in tool_input["templates"][:40]:
             command.extend(["-t", template])
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=self.spec.timeout_seconds,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.spec.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else str(exc)
+            return ToolResult.error(
+                ToolErrorType.TIMEOUT,
+                f"ctf_nuclei timed out after {self.spec.timeout_seconds}s; use fewer explicit templates or a narrower target.",
+                stdout=stdout,
+                stderr=stderr,
+                output={
+                    "observations": [
+                        {
+                            "type": "ctf_nuclei_timeout",
+                            "value": {
+                                "url": tool_input["url"],
+                                "templates": tool_input["templates"][:40],
+                                "command": redact_command(command),
+                                "timeout_seconds": self.spec.timeout_seconds,
+                            },
+                            "confidence": 1.0,
+                        }
+                    ]
+                },
+            )
         if completed.returncode not in {0, 1}:
             return ToolResult.error(
                 ToolErrorType.UNKNOWN,

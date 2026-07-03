@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from vuln_agent.analysis.feature_map import build_feature_map
+from vuln_agent.analysis.semantic_hints import build_semantic_hints_from_observations
 from vuln_agent.memory import MemoryStore
 
 
@@ -70,7 +73,18 @@ def build_report_data(
     )
     workflow_steps = store.list_workflow_steps(run_id)
     observations = fetch_recent_observations(store, run_id)
-    failures = summarize_failures(tool_runs, workflow_steps, endpoints, observations)
+    feature_map = build_feature_map(
+        {
+            "attack_surface_hints": {
+                "recent_endpoints": endpoints,
+                "parameters": fetch_parameter_summaries(store, run_id),
+            },
+            "imported_requests": imported_request_summaries_from_observations(observations),
+            "semantic_hints": build_semantic_hints_from_observations(observations),
+        }
+    )
+    failures = summarize_failures(tool_runs, workflow_steps, endpoints, observations, target)
+    agent_insights = build_agent_insights(observations)
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "run": {
@@ -107,9 +121,14 @@ def build_report_data(
         },
         "workflow_steps": workflow_steps,
         "observations": observations,
+        "feature_research": {
+            "features": feature_map[:20],
+            "total": len(feature_map),
+        },
         "artifacts": artifacts,
         "feedback": feedback,
         "failures_and_limitations": failures,
+        "agent_insights": agent_insights,
     }
 
 
@@ -207,6 +226,161 @@ def fetch_recent_observations(store: MemoryStore, run_id: str) -> list[dict[str,
     return rows
 
 
+def fetch_parameter_summaries(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:
+    return fetch_all(
+        store,
+        """
+        SELECT p.name, p.location, p.inferred_type, COUNT(*) AS count
+        FROM parameters p
+        JOIN endpoints e ON e.id = p.endpoint_id
+        WHERE e.run_id = ?
+        GROUP BY p.name, p.location, p.inferred_type
+        ORDER BY count DESC, p.name
+        LIMIT 80
+        """,
+        (run_id,),
+    )
+
+
+def imported_request_summaries_from_observations(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    results = []
+    for item in observations:
+        if item.get("type") != "imported_http_request":
+            continue
+        value = observation_value(item)
+        results.append(
+            {
+                "endpoint_id": value.get("endpoint_id"),
+                "method": value.get("method"),
+                "url": value.get("url"),
+                "has_body": bool(value.get("body")),
+                "source": "imported_http_request",
+            }
+        )
+    return results
+
+
+def build_agent_insights(observations: list[dict[str, Any]]) -> dict[str, Any]:
+    reflections = [
+        observation_value(item).get("reflection")
+        for item in observations
+        if item.get("type") == "llm_reflection"
+    ]
+    reflections = [item for item in reflections if isinstance(item, dict) and not is_invalid_reflection(item)]
+    if not reflections:
+        return {"source": "rules", "next_steps": [], "hypotheses": [], "false_positive_adjustments": []}
+    latest = reflections[0]
+    next_steps = extract_reflection_next_steps(latest)
+    hypotheses = extract_reflection_hypotheses(latest)
+    false_positive_adjustments = normalize_text_list(latest.get("false_positive_adjustments"))[:5]
+    return {
+        "source": "llm_reflection",
+        "next_steps": next_steps[:6],
+        "hypotheses": hypotheses[:6],
+        "false_positive_adjustments": false_positive_adjustments,
+    }
+
+
+def is_invalid_reflection(reflection: dict[str, Any]) -> bool:
+    text = json.dumps(reflection, ensure_ascii=False).lower()
+    invalid_markers = (
+        "llm reflection output was not valid json",
+        "llm reflection returned a non-object value",
+        "raw_output_preview",
+        "continue with stored findings and conservative validation",
+        "continue conservatively",
+    )
+    if any(marker in text for marker in invalid_markers):
+        return True
+    has_real_content = any(
+        reflection.get(key)
+        for key in ("finding_hypotheses", "hypotheses", "next_steps", "recommendation")
+    )
+    next_strategy = str(reflection.get("next_strategy") or "").strip().lower()
+    if next_strategy and next_strategy not in {
+        "finish",
+        "llm reflection output was not valid json; continue with stored findings and conservative validation.",
+        "llm reflection returned a non-object value; continue conservatively.",
+    }:
+        has_real_content = True
+    return not has_real_content
+
+
+def extract_reflection_next_steps(reflection: dict[str, Any]) -> list[str]:
+    candidates: list[str] = []
+    for key in ("next_strategy", "strategy", "recommendation", "next_steps"):
+        value = reflection.get(key)
+        if isinstance(value, str):
+            candidates.extend(split_suggestion_text(value))
+        elif isinstance(value, list):
+            candidates.extend(normalize_text_list(value))
+    action = reflection.get("parameters")
+    if isinstance(action, dict):
+        candidates.extend(split_suggestion_text(action.get("message")))
+    return dedupe_strings(candidates)
+
+
+def extract_reflection_hypotheses(reflection: dict[str, Any]) -> list[str]:
+    raw_items = reflection.get("finding_hypotheses") or reflection.get("hypotheses") or []
+    if not isinstance(raw_items, list):
+        return []
+    results = []
+    for item in raw_items:
+        if isinstance(item, str):
+            results.append(item)
+        elif isinstance(item, dict):
+            text = item.get("hypothesis") or item.get("title") or item.get("rationale") or item.get("target")
+            if text:
+                results.append(str(text))
+    return dedupe_strings(results)
+
+
+def split_suggestion_text(value: Any) -> list[str]:
+    if not isinstance(value, str):
+        return []
+    text = " ".join(value.split())
+    if not text:
+        return []
+    parts = []
+    for chunk in re_split_suggestions(text):
+        stripped = chunk.strip(" -;；。")
+        if len(stripped) >= 8:
+            parts.append(stripped)
+    return parts or [text]
+
+
+def re_split_suggestions(text: str) -> list[str]:
+    import re
+
+    return re.split(r"(?:\d+[.、]\s*|[；;]\s*|\n+)", text)
+
+
+def normalize_text_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    results = []
+    for item in value:
+        if isinstance(item, str):
+            results.extend(split_suggestion_text(item))
+        elif isinstance(item, dict):
+            text = item.get("summary") or item.get("message") or item.get("next_step") or item.get("hypothesis")
+            if text:
+                results.extend(split_suggestion_text(str(text)))
+    return dedupe_strings(results)
+
+
+def dedupe_strings(values: list[str]) -> list[str]:
+    result = []
+    seen = set()
+    for value in values:
+        normalized = " ".join(str(value).split())
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(normalized)
+    return result
+
+
 def build_scope_section(target: dict[str, Any] | None) -> dict[str, Any]:
     if not target:
         return {}
@@ -276,9 +450,14 @@ def summarize_failures(
     workflow_steps: list[dict[str, Any]],
     endpoints: list[dict[str, Any]] | None = None,
     observations: list[dict[str, Any]] | None = None,
+    target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    promotion_index = scope_promotion_index(observations or [])
+    promoted_hosts = current_allowed_hosts(target)
+    stale_out_of_scope_tools: list[dict[str, Any]] = []
     failed_tools = [
         {
+            "id": row.get("id"),
             "tool_name": row["tool_name"],
             "status": row["status"],
             "error_type": row.get("error_type"),
@@ -288,7 +467,17 @@ def summarize_failures(
             ),
         }
         for row in tool_runs
-        if row["status"] != "ok" and not is_deferred_tool(row)
+        if is_current_failed_tool(row, promotion_index, promoted_hosts, stale_out_of_scope_tools)
+    ]
+    running_tools = [
+        {
+            "id": row.get("id"),
+            "tool_name": row["tool_name"],
+            "status": row["status"],
+            "started_at": row.get("started_at"),
+        }
+        for row in tool_runs
+        if row["status"] == "running"
     ]
     failed_steps = [
         {
@@ -305,21 +494,44 @@ def summarize_failures(
         limitations.append(
             "nuclei 泛模板扫描已延期：交互式模式不再执行容易超时的 broad/tag 扫描；如需深入，请指定模板或使用 nuclei-scan 做长时间扫描。"
         )
+    if stale_out_of_scope_tools:
+        limitations.append(
+            "候选资产加入作用域前产生的 out-of-scope 跳过记录已视为历史限制；请以 scope_promotion 之后的工具结果为准。"
+        )
+    if running_tools:
+        limitations.append(
+            f"仍有 {len(running_tools)} 个工具运行记录处于 running 状态，可能是进程仍在执行或上次会话中断导致未写入完成状态。"
+        )
     if "katana" not in tool_names and "playwright_crawl" not in tool_names:
         limitations.append("本轮没有观察到外部爬虫或浏览器渲染爬取结果。")
     endpoint_urls = [str(item.get("url", "")) for item in (endpoints or [])]
-    if any(
-        any(token in url.lower() for token in ("login", "auth", "student", "teacher"))
-        for url in endpoint_urls
-    ) and not any(name in tool_names for name in ("business_logic", "traffic_import")):
-        limitations.append(
-            "发现登录或身份相关入口，但缺少认证流量、Cookie、HAR 或 Burp 导入；因此无法可靠验证 IDOR、越权等业务逻辑漏洞。"
-        )
-    if any(
+    has_imported_requests = any(item.get("type") == "imported_http_request" for item in (observations or []))
+    business_logic_denied = any(
+        row["tool_name"] == "business_logic" and row.get("error_type") == "permission_denied"
+        for row in tool_runs
+    )
+    second_stage_needs_auth = any(
         observation_value(item).get("needs_auth_context")
         for item in (observations or [])
         if item.get("type") == "second_stage_plan"
+    )
+    if (
+        business_logic_denied
+        or second_stage_needs_auth
+        or (
+            any(any(token in url.lower() for token in ("student", "teacher")) for url in endpoint_urls)
+            and not any(name in tool_names for name in ("business_logic", "traffic_import"))
+        )
     ):
+        if has_imported_requests:
+            limitations.append(
+                "已导入认证流量，可做认证态与去认证态的未授权对比；如需验证跨账号 IDOR/水平越权，仍建议再提供第二个测试账号或第二份认证流量。"
+            )
+        else:
+            limitations.append(
+                "发现登录或身份相关入口，但缺少认证流量、Cookie、HAR 或 Burp 导入；因此无法可靠验证 IDOR、越权等业务逻辑漏洞。"
+            )
+    if second_stage_needs_auth:
         limitations.append(
             "二阶段规划识别到需要认证上下文的攻击面；提供测试账号或 Burp/HAR 流量后，可以继续深入 IDOR 与权限检查。"
         )
@@ -327,9 +539,91 @@ def summarize_failures(
         limitations.append("本轮没有记录到工具调用。")
     return {
         "failed_tools": failed_tools,
+        "running_tools": running_tools,
         "failed_workflow_steps": failed_steps,
         "limitations": limitations,
     }
+
+
+def scope_promotion_index(observations: list[dict[str, Any]]) -> int | None:
+    stale_ids: list[int] = []
+    for item in observations:
+        if item.get("type") != "scope_promotion":
+            continue
+        value = observation_value(item)
+        for tool_run_id in value.get("stale_tool_run_ids", []):
+            if isinstance(tool_run_id, int):
+                stale_ids.append(tool_run_id)
+    return max(stale_ids) if stale_ids else None
+
+
+def is_current_failed_tool(
+    row: dict[str, Any],
+    promotion_index: int | None,
+    promoted_hosts: set[str],
+    stale_out_of_scope_tools: list[dict[str, Any]],
+) -> bool:
+    if row["status"] == "ok" or row["status"] == "running" or is_deferred_tool(row):
+        return False
+    if is_stale_out_of_scope(row, promotion_index, promoted_hosts):
+        stale_out_of_scope_tools.append(row)
+        return False
+    return True
+
+
+def is_stale_out_of_scope(
+    row: dict[str, Any],
+    promotion_index: int | None,
+    promoted_hosts: set[str],
+) -> bool:
+    if row.get("error_type") != "out_of_scope":
+        return False
+    row_id = row.get("id")
+    if promotion_index is not None and isinstance(row_id, int) and row_id <= promotion_index:
+        return True
+    failed_host = host_from_tool_run(row)
+    return bool(failed_host and failed_host in promoted_hosts)
+
+
+def current_allowed_hosts(target: dict[str, Any] | None) -> set[str]:
+    if not isinstance(target, dict):
+        return set()
+    scope = load_json_object(target.get("scope_json"))
+    hosts = set()
+    for key in ("allowed_domains", "allowed_ips"):
+        values = scope.get(key) if isinstance(scope.get(key), list) else []
+        for value in values:
+            host = str(value or "").lower().rstrip(".")
+            if host:
+                hosts.add(host)
+    return hosts
+
+
+def host_from_tool_run(row: dict[str, Any]) -> str:
+    parsed = row.get("parsed") if isinstance(row.get("parsed"), dict) else {}
+    input_data = row.get("input") if isinstance(row.get("input"), dict) else {}
+    candidates = [
+        parsed.get("message"),
+        input_data.get("url"),
+        input_data.get("target"),
+        input_data.get("host"),
+    ]
+    tool_input = input_data.get("tool_input") if isinstance(input_data.get("tool_input"), dict) else {}
+    candidates.extend([tool_input.get("url"), tool_input.get("target"), tool_input.get("host")])
+    for value in candidates:
+        host = host_from_text(str(value or ""))
+        if host:
+            return host
+    return ""
+
+
+def host_from_text(text: str) -> str:
+    match = re.search(r"https?://([^/\s:]+)", text)
+    if match:
+        return match.group(1).lower().rstrip(".")
+    if "." in text and "/" not in text and " " not in text:
+        return text.split(":", 1)[0].lower().rstrip(".")
+    return ""
 
 
 def fetch_one(store: MemoryStore, query: str, params: tuple[Any, ...]) -> dict[str, Any] | None:

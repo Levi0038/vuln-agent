@@ -20,6 +20,15 @@ from vuln_agent.tools.recon import USER_AGENT, decode_body, normalize_url
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 ID_PARAMETER_TYPES = {"id_object"}
 PRIVILEGED_PATH_TOKENS = ("admin", "manage", "internal", "debug", "config")
+AUTH_IDENTITY_HEADERS = {
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+}
 SENSITIVE_BODY_PATTERNS = (
     re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|secret|password)\b"),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
@@ -103,29 +112,36 @@ class BusinessLogicTool(BaseTool):
         auth_profiles = context.auth_profiles or {}
         selected_names = tool_input["profile_names"] or sorted(auth_profiles)
         profiles = [auth_profiles[name] for name in selected_names if name in auth_profiles]
-        if len(profiles) < 2:
+        endpoints = select_replay_endpoints(tool_input, context)
+        if not profiles and not any(has_authenticated_replay_context(item) for item in endpoints):
             return ToolResult.skipped(
                 ToolErrorType.PERMISSION_DENIED,
-                "business_logic requires at least two auth profiles.",
+                "business_logic requires at least one auth profile or an imported authenticated request.",
             )
 
-        endpoints = select_replay_endpoints(tool_input, context)
         findings: list[dict[str, Any]] = []
         observations: list[dict[str, Any]] = []
         replayed = 0
         skipped_unsafe = 0
+        skipped_without_auth_context = 0
         token_cache: dict[str, dict[str, str]] = {profile.name: {} for profile in profiles}
         for endpoint in endpoints[: tool_input["max_endpoints"]]:
             method = str(endpoint.get("method", "GET")).upper()
             if method not in SAFE_METHODS and not tool_input["allow_unsafe_methods"]:
                 skipped_unsafe += 1
                 continue
-            responses = replay_endpoint(endpoint, profiles, self.spec.timeout_seconds, token_cache)
+            replay_profiles = profiles or captured_auth_profiles(endpoint)
+            if not replay_profiles:
+                skipped_without_auth_context += 1
+                continue
+            for profile in replay_profiles:
+                token_cache.setdefault(profile.name, {})
+            responses = replay_endpoint(endpoint, replay_profiles, self.spec.timeout_seconds, token_cache)
             unauth_response = replay_request(
                 endpoint["url"],
                 method,
                 "unauthenticated",
-                endpoint.get("headers") if isinstance(endpoint.get("headers"), dict) else {},
+                strip_identity_headers(endpoint.get("headers") if isinstance(endpoint.get("headers"), dict) else {}),
                 self.spec.timeout_seconds,
                 str(endpoint.get("body") or ""),
             )
@@ -134,16 +150,16 @@ class BusinessLogicTool(BaseTool):
                 build_difference_observation(endpoint["url"], method, responses, unauth_response)
             )
             findings.extend(check_unauthorized_api(endpoint, responses, unauth_response))
-            findings.extend(check_authz_differences(endpoint, responses, profiles))
+            findings.extend(check_authz_differences(endpoint, responses, replay_profiles))
             findings.extend(check_sensitive_leakage(endpoint, responses, unauth_response))
             if tool_input["parameter_mutation"]:
                 findings.extend(
                     run_parameter_mutations(
                         endpoint,
-                        profiles[0],
+                        replay_profiles[0],
                         self.spec.timeout_seconds,
                         tool_input["max_mutations_per_endpoint"],
-                        token_cache.setdefault(profiles[0].name, {}),
+                        token_cache.setdefault(replay_profiles[0].name, {}),
                     )
                 )
 
@@ -152,9 +168,11 @@ class BusinessLogicTool(BaseTool):
                 "type": "business_logic_summary",
                 "value": {
                     "profiles": [profile.public_dict() for profile in profiles],
+                    "replay_mode": replay_mode(profiles),
                     "endpoints_considered": len(endpoints),
                     "requests_replayed": replayed,
                     "skipped_unsafe_methods": skipped_unsafe,
+                    "skipped_without_auth_context": skipped_without_auth_context,
                     "findings": len(findings),
                 },
                 "confidence": 1.0,
@@ -185,6 +203,37 @@ def select_replay_endpoints(tool_input: dict[str, Any], context: ToolCallContext
     if raw_endpoints:
         return raw_endpoints
     return [{"method": "GET", "url": tool_input["url"], "endpoint_id": None}]
+
+
+def has_authenticated_replay_context(endpoint: dict[str, Any]) -> bool:
+    headers = endpoint.get("headers") if isinstance(endpoint.get("headers"), dict) else {}
+    return has_identity_headers(headers)
+
+
+def captured_auth_profiles(endpoint: dict[str, Any]) -> list[AuthProfile]:
+    if not has_authenticated_replay_context(endpoint):
+        return []
+    return [AuthProfile(name="captured_authenticated", headers={}, role="captured")]
+
+
+def replay_mode(profiles: list[AuthProfile]) -> str:
+    if len(profiles) >= 2:
+        return "multi_profile"
+    if len(profiles) == 1:
+        return "single_profile"
+    return "single_authenticated_request"
+
+
+def has_identity_headers(headers: dict[str, Any]) -> bool:
+    return any(str(name).lower() in AUTH_IDENTITY_HEADERS for name in headers)
+
+
+def strip_identity_headers(headers: dict[str, Any]) -> dict[str, str]:
+    return {
+        str(name): str(value)
+        for name, value in headers.items()
+        if str(name).lower() not in AUTH_IDENTITY_HEADERS
+    }
 
 
 def in_scope(url: str, context: ToolCallContext) -> bool:
@@ -263,6 +312,8 @@ def prepare_replay_request(
 ) -> dict[str, Any]:
     endpoint_headers = endpoint.get("headers") if isinstance(endpoint.get("headers"), dict) else {}
     headers = {str(key): str(value) for key, value in endpoint_headers.items()}
+    if profile_headers:
+        headers = strip_identity_headers(headers)
     headers.update(profile_headers)
     url = str(endpoint["url"])
     body = str(endpoint.get("body") or "")

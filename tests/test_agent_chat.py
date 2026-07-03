@@ -12,11 +12,18 @@ from vuln_agent.agent import (
     parse_intent_json,
     run_agent_conversation,
 )
+from vuln_agent.agent.planner import fallback_action_from_state
 from vuln_agent.agent.intent_policy import apply_intent_overrides, infer_user_intent_hints
 from vuln_agent.analysis.llm_reasoning import compress_tool_execution
+from vuln_agent.analysis.feature_map import build_feature_map
+from vuln_agent.analysis.research import build_research_context
 from vuln_agent.cli import app
-from vuln_agent.cli import build_payload_probe_lines
+from vuln_agent.cli import build_next_step_suggestions, build_payload_probe_lines, build_quick_replies
 from vuln_agent.config import load_config
+from vuln_agent.memory import MemoryStore
+from vuln_agent.runs import create_run, load_run
+from vuln_agent.safety import build_scope, classify_discovered_url
+from vuln_agent.safety.scope import AssetScopeStatus
 
 
 class FakePlanner:
@@ -57,6 +64,12 @@ class FakeResponses:
 class FakeClient:
     def __init__(self, outputs: list[str]) -> None:
         self.responses = FakeResponses(outputs)
+
+
+def scope_from_metadata_for_test(metadata: dict[str, object]):
+    from vuln_agent.agent.runner import scope_from_metadata
+
+    return scope_from_metadata(metadata)
 
 
 def test_parse_intent_json_requires_authorization_when_missing() -> None:
@@ -131,7 +144,8 @@ def test_conversation_planner_falls_back_when_repair_fails() -> None:
 
     assert action.action == "run_tool"
     assert action.parameters["tool_name"] == "site_crawl"
-    assert "输出格式异常" in action.reasoning
+    assert "输出格式异常" not in action.reasoning
+    assert "攻击面证据" in action.reasoning
 
 
 def test_conversation_planner_fallback_uses_payload_probe_for_xss_finding() -> None:
@@ -163,6 +177,290 @@ def test_conversation_planner_fallback_uses_payload_probe_for_xss_finding() -> N
     assert probe["vulnerability_type"] == "xss"
 
 
+def test_followup_focus_overrides_old_finding_in_research_context() -> None:
+    hints = infer_user_intent_hints("继续做未授权访问、Mass Assignment、GraphQL introspection 检测")
+    context = build_research_context(
+        {
+            "counts": {"assets": 2, "endpoints": 12, "findings": 1, "tool_runs": 4},
+            "attack_surface_hints": {
+                "recent_endpoints": [{"url": "https://example.com/api/users"}],
+                "parameters": [],
+            },
+            "finding_summaries": [
+                {
+                    "id": 7,
+                    "title": "LLM-guided generic probe produced evidence",
+                    "url": "https://example.com/download/file?attachmentId=1",
+                }
+            ],
+        },
+        hints.to_state(),
+    )
+
+    hypothesis_ids = [item["id"] for item in context["hypotheses"]]
+    assert context["focus"][:3] == ["authorization_logic", "mass_assignment", "graphql"]
+    assert hypothesis_ids[0] == "graphql-introspection-authz"
+    assert "unauthorized-idor-followup" in hypothesis_ids
+    assert "mass-assignment-followup" in hypothesis_ids
+
+
+def test_inferred_graphql_is_not_labeled_as_user_requested() -> None:
+    hints = infer_user_intent_hints("检测https://example.com及相关资产的漏洞，我已有相关授权")
+    context = build_research_context(
+        {
+            "counts": {"assets": 2, "endpoints": 10, "findings": 0, "tool_runs": 2},
+            "attack_surface_hints": {
+                "recent_endpoints": [
+                    {"url": "https://example.com/api/users"},
+                    {"url": "https://example.com/graphql"},
+                ],
+                "parameters": [],
+            },
+            "finding_summaries": [],
+        },
+        hints.to_state(),
+    )
+
+    graphql_hypothesis = next(item for item in context["hypotheses"] if item["id"] == "graphql-introspection-authz")
+    assert graphql_hypothesis["title"] == "GraphQL 入口可能暴露 introspection 或权限问题"
+    assert graphql_hypothesis["evidence"]["requested_by_user"] is False
+
+
+def test_bruteforce_requires_parameters_beyond_authorization() -> None:
+    hints = infer_user_intent_hints("是的我有相关授权，对http://125.222.107.215:12424/进行爆破")
+
+    assert hints.brute_force_requested is True
+    assert hints.brute_force_authorized is True
+    assert hints.brute_force_has_credentials is False
+    assert hints.brute_force_allows_builtin_wordlist is False
+
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "http://125.222.107.215:12424/",
+            "user_intent_hints": hints.to_state(),
+            "memory": {"counts": {"endpoints": 20, "findings": 1, "tool_runs": 5}},
+            "llm_safe_context": {
+                "attack_surface_hints": {
+                    "recent_endpoints": [{"url": "http://125.222.107.215:12424/login"}]
+                }
+            },
+        }
+    )
+
+    assert action.action == "ask_user"
+    assert "登录入口或允许自动发现登录入口" in action.parameters["message"]
+    assert "内置弱口令字典许可" in action.parameters["message"]
+
+
+def test_agent_blocks_bruteforce_tool_until_parameters_are_complete(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_path, project_root=tmp_path)
+    fake_planner = FakePlanner(
+        [
+            AgentAction(
+                "run_tool",
+                {
+                    "target": "http://127.0.0.1:9/",
+                    "authorization_ack": True,
+                    "tool_name": "ctf_dirsearch",
+                    "tool_input": {"url": "http://127.0.0.1:9/"},
+                },
+                "尝试先寻找登录入口。",
+            )
+        ]
+    )
+
+    result = run_agent_conversation(
+        fake_planner,
+        "是的我有相关授权，对http://127.0.0.1:9/进行爆破",
+        config,
+    )
+
+    assert result.needs_input is True
+    assert result.user_message is not None
+    assert "弱口令测试还缺少必要参数" in result.user_message
+    assert "ctf_dirsearch" not in result.user_message
+    assert not (tmp_path / "runs").exists()
+
+
+def test_agent_promotes_candidate_assets_before_active_testing(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
+        encoding="utf-8",
+    )
+    config = load_config(config_path, project_root=tmp_path)
+    scope = build_scope("https://www.youdashidai.com", config.safety)
+    record = create_run("https://www.youdashidai.com", config, scope=scope.to_dict())
+    store = MemoryStore(record.db_path)
+    store.insert_asset(
+        run_id=record.run_id,
+        host="crm.youdashidai.com",
+        source="asset_discovery",
+        scope_status="candidate",
+    )
+    fake_planner = FakePlanner(
+        [
+            AgentAction(
+                "run_tool",
+                {
+                    "tool_name": "safe_scan",
+                    "tool_input": {"url": "https://crm.youdashidai.com"},
+                },
+                "用户要求加入并依次测试，尝试测试 CRM。",
+            ),
+            AgentAction("finish", {"message": "done"}, "完成。"),
+        ]
+    )
+
+    result = run_agent_conversation(
+        fake_planner,
+        "加入并依次测试",
+        config,
+        session_state=AgentSessionState(
+            run_id=record.run_id,
+            target="https://www.youdashidai.com",
+            authorization_ack=True,
+        ),
+    )
+
+    promoted = store.fetch_one(
+        "SELECT scope_status FROM assets WHERE host = ?",
+        ("crm.youdashidai.com",),
+    )
+    promoted_scope = scope_from_metadata_for_test(load_run(record.run_id, config))
+    assert result.needs_input is False
+    assert result.action_trace[0]["action"] == "promote_assets"
+    assert promoted == {"scope_status": "in_scope"}
+    assert classify_discovered_url("https://crm.youdashidai.com", promoted_scope) == AssetScopeStatus.IN_SCOPE
+
+
+def test_fallback_tests_next_in_scope_subdomain_instead_of_reporting() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://www.youdashidai.com",
+            "user_intent_hints": {
+                "subdomain_testing_requested": True,
+                "requested_focus": ["asset_discovery"],
+            },
+            "memory": {"counts": {"assets": 16, "endpoints": 60, "findings": 2, "tool_runs": 12}},
+            "llm_safe_context": {
+                "asset_hints": {
+                    "in_scope_assets": [
+                        {"host": "www.youdashidai.com"},
+                        {"host": "oms.youdashidai.com"},
+                        {"host": "imgs.youdashidai.com"},
+                    ]
+                },
+                "finding_summaries": [
+                    {
+                        "id": 1,
+                        "title": "Missing common security headers",
+                        "url": "https://oms.youdashidai.com",
+                    }
+                ],
+            },
+        }
+    )
+
+    assert action.action == "run_tool"
+    assert action.parameters["tool_name"] == "safe_scan"
+    assert action.parameters["tool_input"]["url"] == "https://oms.youdashidai.com"
+
+
+def test_fallback_honors_authorization_graphql_followup() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://example.com",
+            "user_intent_hints": {
+                "requested_focus": ["authorization_logic", "mass_assignment", "graphql"]
+            },
+            "memory": {"counts": {"endpoints": 12, "findings": 5, "tool_runs": 6}},
+            "llm_safe_context": {
+                "attack_surface_hints": {
+                    "recent_endpoints": [
+                        {"url": "https://example.com/api/users"},
+                        {"url": "https://example.com/graphql"},
+                    ]
+                },
+                "finding_summaries": [
+                    {
+                        "id": 1,
+                        "title": "LLM-guided generic probe produced evidence",
+                        "url": "https://example.com/download/file?attachmentId=1",
+                    }
+                ],
+            },
+        }
+    )
+
+    assert action.action == "run_tool"
+    assert action.parameters["tool_name"] == "advanced_vuln_scan"
+    assert action.parameters["tool_input"]["endpoint_urls"]
+    assert "未授权访问或 GraphQL" in action.reasoning
+
+
+def test_fallback_retries_business_logic_after_old_auth_profile_skip() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://example.com",
+            "user_intent_hints": {},
+            "memory": {"counts": {"endpoints": 149, "findings": 29, "tool_runs": 8}},
+            "research_context": {
+                "focus": ["authorization_logic", "upload", "ssti"],
+                "continuation": {"should_continue": True},
+            },
+            "llm_safe_context": {
+                "attack_surface_hints": {
+                    "recent_endpoints": [
+                        {"url": "https://example.com/api/users"},
+                        {"url": "https://example.com/api/files"},
+                    ]
+                },
+                "recent_tool_results": [
+                    {
+                        "tool": "business_logic",
+                        "status": "skipped",
+                        "error_type": "permission_denied",
+                        "message": "business_logic requires at least two auth profiles.",
+                    }
+                ],
+                "finding_summaries": [
+                    {"id": 1, "title": "Potential file upload surface", "url": "https://example.com/api/files"}
+                ],
+            },
+        }
+    )
+
+    assert action.action == "run_tool"
+    assert action.parameters["tool_name"] == "business_logic"
+    assert action.parameters["tool_input"] == {"url": "https://example.com", "endpoints": []}
+    assert "单份认证抓包" in action.reasoning
+
+
+def test_fallback_asks_for_context_for_mass_assignment_only() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://example.com",
+            "user_intent_hints": {"requested_focus": ["mass_assignment"]},
+            "memory": {"counts": {"endpoints": 12, "findings": 5, "tool_runs": 6}},
+            "llm_safe_context": {"attack_surface_hints": {"recent_endpoints": []}},
+        }
+    )
+
+    assert action.action == "ask_user"
+    assert "Burp XML/HAR" in action.parameters["message"]
+
+
 def test_payload_probe_summary_lines_show_negative_result() -> None:
     lines = build_payload_probe_lines(
         [
@@ -190,6 +488,58 @@ def test_payload_probe_summary_lines_show_negative_result() -> None:
     assert "请求 https://example.com/login?locale=%3Cs%3E" in lines[0]
     assert "片段 `<html>login</html>`" in lines[0]
     assert "未观察到明确漏洞证据" in lines[0]
+
+
+def test_summary_suggestions_only_use_llm_insights() -> None:
+    report_data = {
+        "endpoints": {"items": [{"url": "https://example.com/api/users"}]},
+        "findings": {"items": [{"title": "Potential reflected XSS sink"}]},
+        "failures_and_limitations": {
+            "failed_tools": [
+                {
+                    "tool_name": "business_logic",
+                    "error_type": "permission_denied",
+                    "message": "missing auth",
+                }
+            ],
+            "limitations": ["发现登录入口但缺少认证上下文"],
+        },
+    }
+
+    assert build_next_step_suggestions(report_data, []) == []
+    assert build_quick_replies(report_data) == []
+
+
+def test_summary_suggestions_render_llm_insights() -> None:
+    report_data = {
+        "agent_insights": {
+            "source": "llm_reflection",
+            "next_steps": ["继续确认 resetScroll 的属性上下文是否可执行"],
+            "hypotheses": ["keyword 参数反射已确认，应整理影响和修复建议"],
+            "false_positive_adjustments": [],
+        }
+    }
+
+    suggestions = build_next_step_suggestions(report_data, [])
+    replies = build_quick_replies(report_data)
+
+    assert suggestions[0] == "继续确认 resetScroll 的属性上下文是否可执行"
+    assert any("keyword 参数反射已确认" in item for item in suggestions)
+    assert replies == []
+
+
+def test_quick_replies_require_explicit_llm_output() -> None:
+    report_data = {
+        "agent_insights": {
+            "source": "llm_reflection",
+            "next_steps": ["生成报告并整理证据"],
+            "quick_replies": ["继续确认属性上下文", "导入认证 HAR 后测越权"],
+        }
+    }
+
+    replies = build_quick_replies(report_data)
+
+    assert replies == ["继续确认属性上下文", "导入认证 HAR 后测越权"]
 
 
 def test_payload_probe_tool_summary_keeps_concrete_evidence() -> None:
@@ -229,40 +579,6 @@ def test_payload_probe_tool_summary_keeps_concrete_evidence() -> None:
     assert results[0]["response_excerpt"] == "locale=vulnAgentProbe"
 
 
-def test_english_reasoning_is_rendered_as_chinese(tmp_path: Path, monkeypatch) -> None:
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        f"app:\n  runs_dir: {tmp_path / 'runs'}\n",
-        encoding="utf-8",
-    )
-    fake_planner = FakePlanner(
-        [
-            AgentAction("init_run", {"target": "https://example.com", "authorization_ack": True}, "init"),
-            AgentAction(
-                "run_tool",
-                {"tool_name": "web_probe", "tool_input": {"url": "https://example.com"}},
-                "Starting attack surface recon with passive web_probe to get HTTP status and headers.",
-            ),
-            AgentAction("generate_report", {}, "生成报告。"),
-        ]
-    )
-    monkeypatch.setattr("vuln_agent.cli.create_conversation_planner", lambda _: fake_planner)
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "agent",
-            "我确认有授权，请帮我找 https://example.com 的漏洞",
-            "--config",
-            str(config_path),
-        ],
-    )
-
-    assert result.exit_code == 0
-    assert "需要先获取目标的 HTTP 状态" in result.output
-    assert "Starting attack surface" not in result.output
-
-
 def test_vulnerability_hunt_intent_upgrades_scan_depth() -> None:
     hints = infer_user_intent_hints("我已有http://example.com/#/login的授权，帮我找出其中的漏洞")
     parameters = apply_intent_overrides(
@@ -273,8 +589,8 @@ def test_vulnerability_hunt_intent_upgrades_scan_depth() -> None:
     assert parameters["target"] == "http://example.com/"
     assert parameters["intent_strategy"] == "evidence_driven_vulnerability_hunt"
     assert parameters["preferred_depth"] == "deep"
-    assert "playwright_crawl" in parameters["suggested_tool_sequence"]
-    assert "advanced_vuln_scan" in parameters["suggested_tool_sequence"]
+    assert parameters["planning_style"] == "llm_led_feature_hypothesis"
+    assert "suggested_tool_sequence" not in parameters
     assert parameters["prefer_browser_crawl"] is True
     assert parameters["spa_url"] == "http://example.com/#/login"
 
@@ -597,6 +913,9 @@ def test_agent_business_logic_uses_configured_auth_profiles(tmp_path: Path, monk
 
     assert result.exit_code == 0
     assert "business_logic 完成 status=ok" in result.output
+    state_after_business_logic = fake_planner.messages[3]["state"]
+    assert state_after_business_logic["last_result"]["tool"] == "business_logic"
+    assert state_after_business_logic["last_result"]["status"] == "ok"
 
 
 def test_agent_asset_discovery_uses_configured_sources(tmp_path: Path, monkeypatch) -> None:
@@ -763,6 +1082,82 @@ def test_agent_session_allows_followup_tool_call_without_repeating_target(
     assert first_followup_state["session"]["authorization_ack"] is True
     assert second.session_state is not None
     assert second.session_state.last_result["tool"] == "asset_discovery"
+
+
+def test_related_asset_request_does_not_override_llm_tool_choice(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from vuln_agent.tools import asset_discovery
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "app:",
+                f"  runs_dir: {tmp_path / 'runs'}",
+                "asset_discovery:",
+                "  sources: [crtsh]",
+                "  max_results: 5",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    config = load_config(config_path, project_root=tmp_path)
+    first_planner = FakePlanner(
+        [
+            AgentAction("init_run", {"target": "https://www.wifi.com", "authorization_ack": True}, "创建 run。"),
+            AgentAction("finish", {"message": "先完成"}, "阶段性完成。"),
+        ]
+    )
+    first = run_agent_conversation(
+        first_planner,
+        "我已有 https://www.wifi.com 的授权，请先扫描",
+        config,
+    )
+    assert first.run_result is not None
+
+    monkeypatch.setattr(
+        asset_discovery,
+        "http_get",
+        lambda *args, **kwargs: '[{"name_value": "shop.wifi.com"}]',
+    )
+    followup_planner = FakePlanner(
+        [
+            AgentAction(
+                "run_tool",
+                {"tool_name": "tls_probe", "tool_input": {"url": "https://www.wifi.com"}},
+                "用户询问其他相关资产，先从 TLS SAN 里找域名。",
+            ),
+            AgentAction("generate_report", {}, "生成报告。"),
+        ]
+    )
+
+    second = run_agent_conversation(
+        followup_planner,
+        "其他相关资产的问题呢",
+        config,
+        session_state=first.session_state,
+    )
+
+    assert second.run_result is not None
+    assert second.session_state is not None
+    assert second.session_state.last_result["tool"] == "tls_probe"
+    trace_tool = second.action_trace[0]["parameters"]["tool_name"]
+    assert trace_tool == "tls_probe"
+
+
+def test_related_asset_intent_builds_asset_expansion_hypothesis() -> None:
+    hints = infer_user_intent_hints("其他相关资产的问题呢")
+    context = build_research_context(
+        {"counts": {"assets": 2, "endpoints": 5, "findings": 1, "tool_runs": 4}},
+        hints.to_state(),
+    )
+
+    assert hints.wants_asset_discovery is True
+    assert "asset_discovery" in context["focus"]
+    assert context["hypotheses"][0]["id"] == "asset-expansion-requested"
 
 
 def test_agent_session_preserves_context_after_needs_input(tmp_path: Path) -> None:
@@ -1019,3 +1414,217 @@ def test_research_context_extends_budget_for_open_hypothesis(tmp_path: Path) -> 
     assert result.run_result is not None
     assert any(event.get("type") == "agent_budget_extended" for event in events)
     assert any(event.get("type") == "research_state" for event in events)
+
+
+def test_feature_map_extracts_business_functions_from_endpoints() -> None:
+    features = build_feature_map(
+        {
+            "attack_surface_hints": {
+                "recent_endpoints": [
+                    {"method": "GET", "url": "https://example.com/api/user/profile?id=1", "source": "crawl"},
+                    {"method": "POST", "url": "https://example.com/upload/avatar", "source": "crawl"},
+                    {"method": "GET", "url": "https://example.com/search?q=test", "source": "crawl"},
+                ],
+                "parameters": [{"name": "id"}, {"name": "q"}],
+            }
+        }
+    )
+
+    categories = {item["category"] for item in features}
+    assert "account" in categories or "api" in categories
+    assert "file_transfer" in categories
+    assert "search" in categories
+    assert any("id" in item["parameters"] or "q" in item["parameters"] for item in features)
+
+
+def test_feature_map_includes_semantic_evidence_in_description() -> None:
+    url = "https://example.com/api/user/profile?id=1"
+    features = build_feature_map(
+        {
+            "attack_surface_hints": {
+                "recent_endpoints": [{"method": "GET", "url": url, "source": "crawl"}],
+                "parameters": [{"name": "id"}],
+            },
+            "semantic_hints": {
+                "pages": [{"url": url, "title": "用户资料中心", "source": "web_probe"}],
+                "controls": [{"url": url, "text": "保存资料", "source": "crawl_summary"}],
+                "forms": [
+                    {
+                        "method": "POST",
+                        "url": url,
+                        "fields": [{"name": "mobile", "label": "手机号", "inferred_type": "string"}],
+                        "buttons": ["提交"],
+                    }
+                ],
+                "js_api_contexts": [
+                    {
+                        "url": url,
+                        "source": "https://example.com/static/app.js",
+                        "call": "fetch",
+                        "snippet": "fetch('/api/user/profile?id=1')",
+                    }
+                ],
+                "response_schemas": [
+                    {
+                        "url": url,
+                        "schema": {
+                            "field_paths": ["$.data.mobile", "$.data.userId"],
+                            "sensitive_field_hints": ["$.data.mobile"],
+                        },
+                    }
+                ],
+            },
+        }
+    )
+
+    account = next(item for item in features if item["category"] in {"account", "api"})
+
+    assert "用户资料中心" in account["description"]
+    assert "保存资料" in account["description"]
+    assert "mobile" in account["parameters"]
+    assert account["semantic_evidence"]["js_contexts"][0]["call"] == "fetch"
+    assert "$.data.mobile" in account["semantic_evidence"]["sensitive_field_hints"]
+
+
+def test_research_context_prioritizes_feature_hypotheses() -> None:
+    context = build_research_context(
+        {
+            "counts": {"assets": 1, "endpoints": 3, "findings": 0, "tool_runs": 1},
+            "attack_surface_hints": {
+                "recent_endpoints": [
+                    {"method": "GET", "url": "https://example.com/user/profile?id=1", "source": "crawl"},
+                    {"method": "GET", "url": "https://example.com/api/orders?orderId=1", "source": "crawl"},
+                ],
+                "parameters": [{"name": "id"}, {"name": "orderId"}],
+            },
+            "feature_map": [
+                {
+                    "feature_id": "feature-account-user-1",
+                    "name": "用户中心",
+                    "category": "account",
+                    "confidence": 0.86,
+                    "evidence": ["发现 endpoint: GET https://example.com/user/profile?id=1"],
+                    "endpoints": [{"method": "GET", "url": "https://example.com/user/profile?id=1", "source": "crawl"}],
+                    "parameters": ["id"],
+                    "auth_required_guess": True,
+                    "state_changing_guess": False,
+                }
+            ],
+        },
+        infer_user_intent_hints("我有授权，请根据功能点深入找漏洞").to_state(),
+    )
+
+    assert context["feature_map"]
+    assert context["feature_hypotheses"]
+    assert context["feature_hypotheses"][0]["evidence"]["feature_id"] == "feature-account-user-1"
+    assert "功能点" in context["feature_hypotheses"][0]["title"]
+
+
+def test_fallback_uses_feature_hypothesis_before_report() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://example.com",
+            "user_intent_hints": {},
+            "memory": {"counts": {"endpoints": 5, "findings": 2, "tool_runs": 8}},
+            "research_context": {
+                "feature_hypotheses": [
+                    {
+                        "title": "功能点「用户中心」可能存在认证或越权边界问题",
+                        "suggested_tools": ["business_logic", "advanced_vuln_scan"],
+                        "evidence": {
+                            "feature_id": "feature-account-user-1",
+                            "feature_name": "用户中心",
+                            "endpoints": [
+                                {"method": "GET", "url": "https://example.com/user/profile?id=1", "source": "crawl"}
+                            ],
+                            "parameters": ["id"],
+                        },
+                    }
+                ]
+            },
+            "llm_safe_context": {"finding_summaries": [{"id": 1, "title": "Missing headers", "url": "https://example.com"}]},
+        }
+    )
+
+    assert action.action == "run_tool"
+    assert action.parameters["tool_name"] == "business_logic"
+    assert "用户中心" in action.reasoning
+    assert "输出格式异常" not in action.reasoning
+
+
+def test_fallback_requested_focus_precedes_generic_feature_hypothesis() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://example.com",
+            "user_intent_hints": {"requested_focus": ["authorization_logic", "graphql"]},
+            "memory": {"counts": {"endpoints": 8, "findings": 1, "tool_runs": 6}},
+            "research_context": {
+                "feature_hypotheses": [
+                    {
+                        "title": "功能点「参数化接口」可能存在 API 未授权或参数边界问题",
+                        "suggested_tools": ["business_logic", "advanced_vuln_scan"],
+                        "evidence": {
+                            "feature_id": "feature-parameters",
+                            "feature_name": "参数化接口",
+                            "endpoints": [],
+                            "parameters": ["id"],
+                        },
+                    }
+                ]
+            },
+            "llm_safe_context": {
+                "attack_surface_hints": {
+                    "recent_endpoints": [{"url": "https://example.com/graphql"}]
+                },
+                "finding_summaries": [
+                    {"id": 1, "title": "Existing finding", "url": "https://example.com/graphql"}
+                ],
+            },
+        }
+    )
+
+    assert action.action == "run_tool"
+    assert action.parameters["tool_name"] == "advanced_vuln_scan"
+    assert "参数化接口" not in action.reasoning
+    assert "输出格式异常" not in action.reasoning
+
+
+def test_fallback_existing_finding_precedes_generic_feature_hypothesis() -> None:
+    action = fallback_action_from_state(
+        {
+            "run_id": "r1",
+            "target": "https://example.com",
+            "user_intent_hints": {},
+            "memory": {"counts": {"endpoints": 8, "findings": 1, "tool_runs": 6}},
+            "research_context": {
+                "feature_hypotheses": [
+                    {
+                        "title": "功能点「参数化接口」可能存在 API 未授权或参数边界问题",
+                        "suggested_tools": ["business_logic", "advanced_vuln_scan"],
+                        "evidence": {
+                            "feature_id": "feature-parameters",
+                            "feature_name": "参数化接口",
+                            "endpoints": [],
+                            "parameters": ["id"],
+                        },
+                    }
+                ]
+            },
+            "llm_safe_context": {
+                "finding_summaries": [
+                    {
+                        "id": 1,
+                        "title": "Potential reflected XSS sink",
+                        "url": "https://example.com/search?q=test",
+                    }
+                ],
+            },
+        }
+    )
+
+    assert action.action == "run_tool"
+    assert action.parameters["tool_name"] == "llm_payload_probe"
+    assert "参数化接口" not in action.reasoning
+    assert "输出格式异常" not in action.reasoning

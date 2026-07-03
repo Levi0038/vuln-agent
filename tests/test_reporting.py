@@ -11,6 +11,7 @@ from vuln_agent.reporting import build_report_data, render_markdown_report
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RiskPolicy, build_scope
 from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
+from vuln_agent.memory.store import dump_json
 
 
 def create_run_with_findings(tmp_path: Path):
@@ -114,3 +115,129 @@ def test_report_explains_auth_context_needed_for_second_stage(tmp_path: Path) ->
     limitations = "\n".join(report["failures_and_limitations"]["limitations"])
     assert "认证流量" in limitations
     assert "Burp/HAR" in limitations
+
+
+def test_report_data_extracts_llm_reflection_insights(tmp_path: Path) -> None:
+    server, _, record, store, metadata = create_run_with_findings(tmp_path)
+    try:
+        store.insert_observation(
+            run_id=record.run_id,
+            source_tool="agent_reasoning",
+            observation_type="llm_reflection",
+            value={
+                "reflection": {
+                    "next_strategy": "优先复核 wp-config.php_Old 的 403 是否稳定；再验证 upload.php3 是否只暴露路径而非真实上传接口。",
+                    "hypotheses": [
+                        {"hypothesis": "缓存投毒 finding 未被 payload probe 复现，可能是误报或仅 header 级别回显。"}
+                    ],
+                    "false_positive_adjustments": ["后续降低未复现 header 反射 finding 的优先级。"],
+                }
+            },
+            confidence=0.9,
+        )
+        report = build_report_data(store, record.run_id, metadata)
+    finally:
+        server.shutdown()
+
+    insights = report["agent_insights"]
+    assert insights["source"] == "llm_reflection"
+    assert any("wp-config.php_Old" in item for item in insights["next_steps"])
+    assert any("缓存投毒" in item for item in insights["hypotheses"])
+
+
+def test_report_data_ignores_invalid_llm_reflection_fallback(tmp_path: Path) -> None:
+    server, _, record, store, metadata = create_run_with_findings(tmp_path)
+    try:
+        store.insert_observation(
+            run_id=record.run_id,
+            source_tool="agent_reasoning",
+            observation_type="llm_reflection",
+            value={
+                "reflection": {
+                    "hypotheses": [],
+                    "next_strategy": "LLM reflection output was not valid JSON; continue with stored findings and conservative validation.",
+                    "false_positive_adjustments": [],
+                    "raw_output_preview": "not json",
+                }
+            },
+            confidence=0.9,
+        )
+        report = build_report_data(store, record.run_id, metadata)
+    finally:
+        server.shutdown()
+
+    assert report["agent_insights"]["source"] == "rules"
+    assert report["agent_insights"]["next_steps"] == []
+
+
+def test_report_filters_stale_scope_failures_and_separates_running_tools(tmp_path: Path) -> None:
+    server, _, record, store, metadata = create_run_with_findings(tmp_path)
+    try:
+        stale_id = store.insert_tool_run(
+            run_id=record.run_id,
+            tool_name="llm_payload_probe",
+            input_json={"url": "https://crm.example.com/register"},
+            status="skipped",
+            parsed_json={"message": "Active target is not in scope: https://crm.example.com/register"},
+            error_type="out_of_scope",
+        )
+        store.insert_observation(
+            run_id=record.run_id,
+            source_tool="agent_scope",
+            observation_type="scope_promotion",
+            value={"promoted_hosts": ["crm.example.com"], "stale_tool_run_ids": [stale_id]},
+            confidence=1.0,
+        )
+        store.start_tool_run(
+            run_id=record.run_id,
+            tool_name="ctf_dirsearch",
+            input_json={"url": "https://crm.example.com"},
+        )
+        store.insert_tool_run(
+            run_id=record.run_id,
+            tool_name="safe_scan",
+            input_json={"url": "https://crm.example.com"},
+            status="error",
+            parsed_json={"message": "[Errno 11001] getaddrinfo failed"},
+            error_type="network_error",
+        )
+
+        report = build_report_data(store, record.run_id, metadata)
+    finally:
+        server.shutdown()
+
+    failures = report["failures_and_limitations"]
+    failed_tool_names = [item["tool_name"] for item in failures["failed_tools"]]
+    assert "llm_payload_probe" not in failed_tool_names
+    assert "safe_scan" in failed_tool_names
+    assert failures["running_tools"][0]["tool_name"] == "ctf_dirsearch"
+    assert any("历史限制" in item for item in failures["limitations"])
+
+
+def test_report_filters_scope_failure_when_host_is_now_allowed(tmp_path: Path) -> None:
+    server, _, record, store, metadata = create_run_with_findings(tmp_path)
+    try:
+        scope = dict(metadata["scope"])
+        scope["allowed_domains"] = [*scope.get("allowed_domains", []), "crm.example.com"]
+        with store.connect() as connection:
+            connection.execute(
+                "UPDATE targets SET scope_json = ? WHERE run_id = ?",
+                (dump_json(scope), record.run_id),
+            )
+            connection.commit()
+        store.insert_tool_run(
+            run_id=record.run_id,
+            tool_name="safe_scan",
+            input_json={"url": "https://crm.example.com"},
+            status="skipped",
+            parsed_json={"message": "Active target is not in scope: https://crm.example.com"},
+            error_type="out_of_scope",
+        )
+
+        report = build_report_data(store, record.run_id, metadata)
+    finally:
+        server.shutdown()
+
+    failed_tool_names = [item["tool_name"] for item in report["failures_and_limitations"]["failed_tools"]]
+    assert "safe_scan" not in failed_tool_names
+    assert any("历史限制" in item for item in report["failures_and_limitations"]["limitations"])

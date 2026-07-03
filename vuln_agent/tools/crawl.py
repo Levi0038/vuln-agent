@@ -61,6 +61,7 @@ class SiteCrawlTool(BaseTool):
         parsed = ParsedPage.from_html(body_text, url)
         script_result = fetch_script_api_paths(parsed.scripts, url, self.spec.timeout_seconds)
         parsed.api_paths.extend(script_result["paths"])
+        parsed.api_contexts.extend(script_result.get("contexts", []))
         output = build_crawl_output(url, response.status_code, parsed)
         output["observations"].append(
             {
@@ -200,29 +201,48 @@ class ParsedPage(HTMLParser):
     def __init__(self, base_url: str) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
+        self.title: str | None = None
         self.links: list[str] = []
         self.scripts: list[str] = []
         self.forms: list[dict[str, Any]] = []
+        self.control_texts: list[str] = []
+        self.api_paths: list[str] = []
+        self.api_contexts: list[dict[str, Any]] = []
         self._current_form: dict[str, Any] | None = None
+        self._capture_tag: str | None = None
+        self._capture_text: list[str] = []
 
     @classmethod
     def from_html(cls, html: str, base_url: str) -> "ParsedPage":
         parser = cls(base_url)
         parser.feed(html)
         parser.close()
-        parser.api_paths = extract_api_paths(html, base_url)
+        parser.api_contexts = extract_api_path_contexts(html, base_url, base_url)
+        parser.api_paths = [item["url"] for item in parser.api_contexts]
         return parser
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
         attributes = {key.lower(): value for key, value in attrs}
-        if tag == "a" and attributes.get("href"):
+        if tag == "title":
+            self._capture_tag = "title"
+            self._capture_text = []
+        elif tag == "button":
+            self._capture_tag = "button"
+            self._capture_text = []
+            value = clean_text(attributes.get("value"))
+            if value:
+                append_text(self.control_texts, value)
+                if self._current_form is not None:
+                    append_text(self._current_form.setdefault("buttons", []), value)
+        elif tag == "a" and attributes.get("href"):
             self.links.append(urljoin(self.base_url, str(attributes["href"])))
         elif tag == "script" and attributes.get("src"):
             self.scripts.append(urljoin(self.base_url, str(attributes["src"])))
         elif tag == "form":
             method = str(attributes.get("method") or "GET").upper()
             action = urljoin(self.base_url, str(attributes.get("action") or self.base_url))
-            self._current_form = {"method": method, "url": action, "parameters": []}
+            self._current_form = {"method": method, "url": action, "parameters": [], "buttons": []}
         elif tag in {"input", "textarea", "select", "button"} and self._current_form is not None:
             name = attributes.get("name")
             if name:
@@ -232,11 +252,40 @@ class ParsedPage(HTMLParser):
                         "location": "query" if self._current_form["method"] == "GET" else "body",
                         "sample_value": attributes.get("value"),
                         "inferred_type": infer_parameter_type(str(name), attributes.get("type")),
+                        "field_type": attributes.get("type") or tag,
+                        "placeholder": clean_text(attributes.get("placeholder")),
+                        "label": clean_text(
+                            attributes.get("aria-label")
+                            or attributes.get("title")
+                            or attributes.get("placeholder")
+                        ),
                     }
                 )
+            if tag == "input" and str(attributes.get("type") or "").lower() in {"submit", "button", "reset"}:
+                text = clean_text(attributes.get("value"))
+                if text:
+                    append_text(self.control_texts, text)
+                    append_text(self._current_form.setdefault("buttons", []), text)
+
+    def handle_data(self, data: str) -> None:
+        if self._capture_tag is not None:
+            self._capture_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "form" and self._current_form is not None:
+        tag = tag.lower()
+        if tag == "title" and self._capture_tag == "title":
+            self.title = clean_text(" ".join(self._capture_text)) or self.title
+            self._capture_tag = None
+            self._capture_text = []
+        elif tag == "button" and self._capture_tag == "button":
+            text = clean_text(" ".join(self._capture_text))
+            if text:
+                append_text(self.control_texts, text)
+                if self._current_form is not None:
+                    append_text(self._current_form.setdefault("buttons", []), text)
+            self._capture_tag = None
+            self._capture_text = []
+        elif tag == "form" and self._current_form is not None:
             self.forms.append(self._current_form)
             self._current_form = None
 
@@ -270,10 +319,13 @@ def build_crawl_output(url: str, status_code: int, parsed: ParsedPage) -> dict[s
                 "type": "crawl_summary",
                 "value": {
                     "url": url,
+                    "title": parsed.title,
                     "links": parsed.links[:MAX_CRAWL_ITEMS],
                     "scripts": parsed.scripts[:MAX_CRAWL_ITEMS],
                     "forms": parsed.forms[:MAX_CRAWL_ITEMS],
+                    "control_texts": parsed.control_texts[:MAX_CRAWL_ITEMS],
                     "api_paths": parsed.api_paths[:MAX_CRAWL_ITEMS],
+                    "api_contexts": parsed.api_contexts[:MAX_CRAWL_ITEMS],
                 },
                 "confidence": 0.9,
             }
@@ -349,16 +401,29 @@ def extract_query_parameters(url: str, method: str = "GET") -> list[dict[str, An
 
 
 def extract_api_paths(html: str, base_url: str) -> list[str]:
-    paths = []
+    return [item["url"] for item in extract_api_path_contexts(html, base_url, base_url)]
+
+
+def extract_api_path_contexts(text: str, base_url: str, source_url: str) -> list[dict[str, Any]]:
+    contexts: list[dict[str, Any]] = []
     for pattern in (API_PATH_PATTERN, FETCH_AXIOS_PATTERN, ROUTE_PATH_PATTERN):
-        for match in pattern.finditer(html):
-            paths.append(normalize_discovered_path(match.group("path"), base_url))
-    return unique_items(paths)
+        for match in pattern.finditer(text):
+            raw_path = match.group("path")
+            contexts.append(
+                {
+                    "url": normalize_discovered_path(raw_path, base_url),
+                    "source": source_url,
+                    "call": infer_js_call(pattern, match),
+                    "snippet": compact_snippet(text, match.start(), match.end()),
+                }
+            )
+    return unique_api_contexts(contexts)
 
 
 def fetch_script_api_paths(script_urls: list[str], base_url: str, timeout_seconds: int) -> dict[str, Any]:
     parsed_base = urlparse(base_url)
     paths: list[str] = []
+    contexts: list[dict[str, Any]] = []
     scripts_checked = 0
     scripts_failed = 0
     for script_url in unique_items(script_urls)[:20]:
@@ -372,13 +437,16 @@ def fetch_script_api_paths(script_urls: list[str], base_url: str, timeout_second
             scripts_failed += 1
             continue
         body_text = decode_body(response.body, response.headers)
-        paths.extend(extract_api_paths(body_text, script_url))
+        extracted_contexts = extract_api_path_contexts(body_text, base_url, script_url)
+        contexts.extend(extracted_contexts)
+        paths.extend(item["url"] for item in extracted_contexts)
     unique_paths = unique_items(paths)
     return {
         "scripts_seen": len(unique_items(script_urls)),
         "scripts_checked": scripts_checked,
         "scripts_failed": scripts_failed,
         "paths": unique_paths[:MAX_CRAWL_ITEMS],
+        "contexts": unique_api_contexts(contexts)[:MAX_CRAWL_ITEMS],
         "truncated": len(unique_paths) > MAX_CRAWL_ITEMS,
     }
 
@@ -434,6 +502,45 @@ def unique_items(values: list[str]) -> list[str]:
         seen.add(cleaned)
         unique.append(cleaned)
     return unique
+
+
+def unique_api_contexts(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen = set()
+    unique = []
+    for value in values:
+        key = (value.get("url"), value.get("source"), value.get("call"))
+        if not value.get("url") or key in seen:
+            continue
+        seen.add(key)
+        unique.append(value)
+    return unique
+
+
+def append_text(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+def clean_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def compact_snippet(text: str, start: int, end: int, radius: int = 90) -> str:
+    return clean_text(text[max(0, start - radius): min(len(text), end + radius)])
+
+
+def infer_js_call(pattern: re.Pattern[str], match: re.Match[str]) -> str:
+    snippet = match.group(0).lower()
+    if pattern is FETCH_AXIOS_PATTERN:
+        if "axios" in snippet:
+            return "axios"
+        if "fetch" in snippet:
+            return "fetch"
+        if "open" in snippet:
+            return "xhr_open"
+    if pattern is ROUTE_PATH_PATTERN:
+        return "route_config"
+    return "string_literal"
 
 
 def normalize_discovered_path(path: str, base_url: str) -> str:

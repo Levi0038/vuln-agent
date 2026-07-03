@@ -187,6 +187,33 @@ def test_extract_api_paths_from_spa_javascript_patterns() -> None:
     assert "https://example.com/graphql" in paths
 
 
+def test_parsed_page_extracts_semantic_evidence() -> None:
+    html = """
+    <html>
+      <head><title>用户资料中心</title></head>
+      <body>
+        <button>保存资料</button>
+        <form method="post" action="/api/user/profile">
+          <input name="mobile" placeholder="手机号">
+          <input type="submit" value="提交">
+        </form>
+        <script>fetch('/api/user/profile?id=1')</script>
+      </body>
+    </html>
+    """
+
+    parsed = crawl.ParsedPage.from_html(html, "https://example.com/account")
+
+    assert parsed.title == "用户资料中心"
+    assert "保存资料" in parsed.control_texts
+    assert "提交" in parsed.forms[0]["buttons"]
+    assert parsed.forms[0]["parameters"][0]["label"] == "手机号"
+    assert {
+        "url": "https://example.com/api/user/profile?id=1",
+        "call": "fetch",
+    } in [{"url": item["url"], "call": item["call"]} for item in parsed.api_contexts]
+
+
 def fetch_all(store: MemoryStore, query: str, params: tuple[object, ...]) -> list[dict[str, object]]:
     with store.connect() as connection:
         return [dict(row) for row in connection.execute(query, params).fetchall()]

@@ -19,14 +19,19 @@ from vuln_agent.analysis.llm_reasoning import (
 )
 from vuln_agent.analysis.research import build_research_context
 from vuln_agent.analysis.openapi import extract_openapi_endpoints, load_openapi_document
-from vuln_agent.analysis.traffic_import import load_traffic_requests, persist_imported_requests
+from vuln_agent.analysis.traffic_import import (
+    enrich_endpoints_with_imported_requests,
+    load_traffic_requests,
+    persist_imported_requests,
+)
 from vuln_agent.auth import load_auth_profiles
 from vuln_agent.config import AppConfig
 from vuln_agent.graph import WorkflowOptions, run_workflow
 from vuln_agent.memory import MemoryStore
 from vuln_agent.reporting import build_report_data, write_json_report, write_markdown_report
 from vuln_agent.runs import create_run, load_run
-from vuln_agent.safety import RateLimit, RiskPolicy, build_scope
+from vuln_agent.safety import RateLimit, RiskPolicy, Scope, Target, build_scope
+from vuln_agent.scope_promotion import promote_assets_to_scope
 from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
 
 
@@ -108,6 +113,7 @@ def run_agent_conversation(
             "init_run",
             "import_openapi",
             "import_traffic",
+            "promote_assets",
             "run_tool",
             "run_workflow",
             "reflect",
@@ -168,6 +174,7 @@ def run_agent_conversation(
             ),
             reasoning=augment_reasoning_with_overrides(action.reasoning, intent_hints),
         )
+        action = apply_safety_guardrails(action, state, intent_hints.to_state())
         trace_item = {
             "action": action.action,
             "parameters": redact_action_parameters(action.parameters),
@@ -242,6 +249,9 @@ def run_agent_conversation(
         elif action.action == "import_traffic":
             last_run_id = require_run_id(state, last_run_id)
             state["last_result"] = execute_traffic_import(action, config, last_run_id, notes)
+        elif action.action == "promote_assets":
+            last_run_id = require_run_id(state, last_run_id)
+            state["last_result"] = execute_promote_assets(action, config, last_run_id, notes)
         elif action.action == "run_tool":
             last_run_id = require_run_id(state, last_run_id)
             tool_summary = execute_tool_action(
@@ -453,6 +463,7 @@ def action_requires_run(action_name: str) -> bool:
     return action_name in {
         "import_openapi",
         "import_traffic",
+        "promote_assets",
         "run_tool",
         "run_workflow",
         "reflect",
@@ -588,6 +599,33 @@ def execute_traffic_import(
     }
 
 
+def execute_promote_assets(
+    action: AgentAction,
+    config: AppConfig,
+    run_id: str,
+    notes: list[str],
+) -> dict[str, Any]:
+    metadata = load_run(run_id, config)
+    store = MemoryStore(Path(str(metadata["db_path"])))
+    asset_ids = normalize_int_list(action.parameters.get("asset_ids"))
+    hosts = normalize_string_list(action.parameters.get("hosts"))
+    result = promote_assets_to_scope(
+        store=store,
+        run_id=run_id,
+        metadata=metadata,
+        asset_ids=asset_ids or None,
+        hosts=hosts or None,
+    )
+    notes.append(f"Promoted {result.count} candidate assets into active scope.")
+    return {
+        "tool": "promote_assets",
+        "status": "ok",
+        "promoted_hosts": result.promoted_hosts,
+        "skipped_hosts": result.skipped_hosts,
+        "message": f"已将 {result.count} 个候选资产加入主动测试作用域。",
+    }
+
+
 def execute_workflow_action(
     action: AgentAction,
     config: AppConfig,
@@ -597,7 +635,7 @@ def execute_workflow_action(
 ) -> None:
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
-    scope = build_scope(str(metadata["target"]), config.safety)
+    scope = scope_from_metadata(metadata)
     scan_profile = str(action.parameters.get("scan_profile") or "standard").lower()
     external_tools = bool(action.parameters.get("external_tools", False)) or scan_profile == "full"
     nuclei = bool(action.parameters.get("nuclei", False)) or scan_profile == "full"
@@ -640,13 +678,13 @@ def execute_tool_action(
     metadata = load_run(run_id, config)
     store = MemoryStore(Path(str(metadata["db_path"])))
     registry = default_registry()
-    scope = build_scope(str(metadata["target"]), config.safety)
+    scope = scope_from_metadata(metadata)
     raw_tool_input = action.parameters.get("tool_input")
     tool_input = raw_tool_input if isinstance(raw_tool_input, dict) else {}
     tool_input.setdefault("url", str(metadata["target"]))
     if tool_name in {"safe_scan", "advanced_vuln_scan", "nuclei"}:
         tool_input.setdefault("endpoint_urls", fetch_endpoint_urls(store, run_id))
-    if tool_name == "nuclei":
+    if tool_name in {"nuclei", "ctf_nuclei"}:
         tool_input.setdefault("interactive_mode", True)
     if tool_name == "asset_discovery":
         discovery_config = config.asset_discovery
@@ -655,7 +693,10 @@ def execute_tool_action(
         tool_input.setdefault("oneforall_path", discovery_config.get("oneforall_path", ""))
         tool_input.setdefault("platforms", discovery_config.get("platforms", {}))
     if tool_name == "business_logic":
-        tool_input.setdefault("endpoints", fetch_replay_endpoints(store, run_id))
+        endpoints = tool_input.get("endpoints")
+        if not isinstance(endpoints, list) or not endpoints:
+            endpoints = fetch_replay_endpoints(store, run_id)
+        tool_input["endpoints"] = enrich_endpoints_with_imported_requests(store, run_id, endpoints)
     context = ToolCallContext(
         run_id=run_id,
         run_dir=Path(str(metadata["run_dir"])),
@@ -979,6 +1020,160 @@ def require_run_id(state: dict[str, Any], last_run_id: str | None) -> str:
     return str(run_id)
 
 
+def scope_from_metadata(metadata: dict[str, Any]) -> Scope:
+    raw_scope = metadata.get("scope")
+    if not isinstance(raw_scope, dict):
+        return build_scope(str(metadata["target"]), {})
+    raw_target = raw_scope.get("target")
+    if not isinstance(raw_target, dict):
+        return build_scope(str(metadata["target"]), {})
+    return Scope(
+        target=Target(
+            raw=str(raw_target.get("raw", metadata.get("target", ""))),
+            normalized=str(raw_target.get("normalized", metadata.get("target", ""))),
+            kind=str(raw_target.get("kind", "domain")),
+            host=str(raw_target.get("host", "")),
+            scheme=str(raw_target.get("scheme")) if raw_target.get("scheme") is not None else None,
+            port=int(raw_target["port"]) if raw_target.get("port") is not None else None,
+        ),
+        mode=str(raw_scope.get("mode", "broad")),
+        candidate_assets_enabled=bool(raw_scope.get("candidate_assets_enabled", True)),
+        active_testing_requires_in_scope=bool(raw_scope.get("active_testing_requires_in_scope", True)),
+        allowed_domains=tuple(str(item) for item in raw_scope.get("allowed_domains", [])),
+        allowed_ips=tuple(str(item) for item in raw_scope.get("allowed_ips", [])),
+        allowed_schemes=tuple(str(item) for item in raw_scope.get("allowed_schemes", [])),
+        allowed_ports=tuple(int(item) for item in raw_scope.get("allowed_ports", [])),
+        max_depth=raw_scope.get("max_depth") if isinstance(raw_scope.get("max_depth"), int) else None,
+    )
+
+
+def apply_safety_guardrails(
+    action: AgentAction,
+    state: dict[str, Any],
+    intent_state: dict[str, Any],
+) -> AgentAction:
+    """只保留安全边界，不再把业务意图改写成固定扫描流程。"""
+
+    action = enforce_candidate_scope_promotion(action, state, intent_state)
+    return enforce_bruteforce_parameter_gate(action, intent_state)
+
+
+def enforce_bruteforce_parameter_gate(action: AgentAction, intent_state: dict[str, Any]) -> AgentAction:
+    if not bool(intent_state.get("brute_force_requested")):
+        return action
+    missing = missing_bruteforce_parameters(intent_state)
+    if not missing:
+        return action
+    blocked_tools = {
+        "nuclei",
+        "ctf_nuclei",
+        "ctf_dirsearch",
+        "dirsearch",
+        "site_crawl",
+        "playwright_crawl",
+        "llm_payload_probe",
+        "business_logic",
+    }
+    tool_name = clean_parameter(action.parameters.get("tool_name"))
+    if action.action in {"run_tool", "run_workflow"} and (action.action == "run_workflow" or tool_name in blocked_tools):
+        target = clean_parameter(action.parameters.get("target")) or clean_parameter(intent_state.get("normalized_target"))
+        return AgentAction(
+            "ask_user",
+            {
+                "message": (
+                    f"弱口令测试还缺少必要参数：{'、'.join(missing)}。"
+                    f"请补充 {target or '当前目标'} 的登录入口，或明确允许我先自动发现登录入口；"
+                    "同时提供用户名/密码列表，或明确允许使用内置弱口令字典，并说明低速率限制和账号锁定风险要求。"
+                )
+            },
+            "弱口令爆破属于高影响主动测试，当前参数不完整，已拦截工具调用并改为补充信息确认。",
+        )
+    return action
+
+
+def enforce_candidate_scope_promotion(
+    action: AgentAction,
+    state: dict[str, Any],
+    intent_state: dict[str, Any],
+) -> AgentAction:
+    if not bool(intent_state.get("candidate_scope_confirmed")):
+        return action
+    if action.action == "promote_assets":
+        return action
+    if candidate_scope_promotion_already_ran(state):
+        return action
+    safe_context = state.get("llm_safe_context") if isinstance(state.get("llm_safe_context"), dict) else {}
+    asset_hints = safe_context.get("asset_hints") if isinstance(safe_context.get("asset_hints"), dict) else {}
+    candidate_assets = asset_hints.get("candidate_assets") if isinstance(asset_hints.get("candidate_assets"), list) else []
+    hosts = [
+        str(item.get("host") or "")
+        for item in candidate_assets
+        if isinstance(item, dict) and item.get("host")
+    ]
+    if not hosts:
+        return action
+    return AgentAction(
+        "promote_assets",
+        {"hosts": hosts, "allow_unsafe_methods": False},
+        "用户已确认候选资产授权并要求加入测试；先将候选资产提升为 in_scope 并同步扩展 run 作用域，再继续主动测试。",
+    )
+
+
+def candidate_scope_promotion_already_ran(state: dict[str, Any]) -> bool:
+    completed_actions = state.get("completed_actions") if isinstance(state.get("completed_actions"), list) else []
+    if any(isinstance(item, dict) and item.get("action") == "promote_assets" for item in completed_actions):
+        return True
+    last_result = state.get("last_result") if isinstance(state.get("last_result"), dict) else {}
+    return last_result.get("tool") == "promote_assets"
+
+
+def asset_discovery_already_ran(state: dict[str, Any]) -> bool:
+    safe_context = state.get("llm_safe_context") if isinstance(state.get("llm_safe_context"), dict) else {}
+    recent_tools = safe_context.get("recent_tool_results") if isinstance(safe_context.get("recent_tool_results"), list) else []
+    if any(isinstance(item, dict) and item.get("tool") == "asset_discovery" for item in recent_tools):
+        return True
+    completed_actions = state.get("completed_actions") if isinstance(state.get("completed_actions"), list) else []
+    return any(
+        isinstance(item, dict)
+        and isinstance(item.get("parameters"), dict)
+        and item["parameters"].get("tool_name") == "asset_discovery"
+        for item in completed_actions
+    )
+
+
+def missing_bruteforce_parameters(intent_state: dict[str, Any]) -> list[str]:
+    missing = []
+    if not intent_state.get("brute_force_authorized"):
+        missing.append("明确的弱口令爆破授权")
+    if not (intent_state.get("brute_force_allows_login_discovery") or intent_state.get("brute_force_login_endpoint")):
+        missing.append("登录入口或允许自动发现登录入口")
+    if not (intent_state.get("brute_force_has_credentials") or intent_state.get("brute_force_allows_builtin_wordlist")):
+        missing.append("用户名/密码列表或内置弱口令字典许可")
+    if not intent_state.get("brute_force_rate_confirmed"):
+        missing.append("低速率和账号锁定风险约束")
+    return missing
+
+
+def normalize_int_list(value: Any) -> list[int]:
+    items = value if isinstance(value, list) else []
+    result = []
+    for item in items:
+        text = str(item).strip()
+        if text.isdigit():
+            result.append(int(text))
+    return result
+
+
+def normalize_string_list(value: Any) -> list[str]:
+    items = value if isinstance(value, list) else []
+    result = []
+    for item in items:
+        text = str(item).strip()
+        if text:
+            result.append(text)
+    return result
+
+
 def clean_parameter(value: Any) -> str | None:
     if value is None:
         return None
@@ -1077,8 +1272,12 @@ def fetch_replay_endpoints(store: MemoryStore, run_id: str) -> list[dict[str, An
             """
             SELECT id, method, url, source
             FROM endpoints
-            WHERE run_id = ? AND method IN ('GET', 'HEAD', 'OPTIONS')
+            WHERE run_id = ?
             ORDER BY
+                CASE
+                    WHEN method IN ('GET', 'HEAD', 'OPTIONS') THEN 0
+                    ELSE 1
+                END,
                 CASE
                     WHEN lower(url) LIKE '%api%' THEN 0
                     WHEN lower(url) LIKE '%student%' THEN 1
@@ -1132,6 +1331,7 @@ def describe_selected_action(action: AgentAction) -> str:
         "init_run": "LLM 决定先创建扫描任务。",
         "import_openapi": "LLM 决定导入 OpenAPI/Swagger 文档。",
         "import_traffic": "LLM 决定导入抓包或原始请求。",
+        "promote_assets": "LLM 决定将已确认授权的候选资产加入主动测试作用域。",
         "run_tool": f"LLM 决定调用细粒度工具 {clean_parameter(action.parameters.get('tool_name')) or '-'}。",
         "run_workflow": "LLM 决定运行多阶段扫描工作流。",
         "reflect": "LLM 决定先反思已有证据并调整策略。",
@@ -1155,6 +1355,9 @@ def describe_action_start(action: AgentAction) -> str:
     if action.action == "run_tool":
         tool = clean_parameter(action.parameters.get("tool_name")) or "-"
         return f"正在调用工具 {tool}。"
+    if action.action == "promote_assets":
+        hosts = action.parameters.get("hosts") if isinstance(action.parameters.get("hosts"), list) else []
+        return f"正在将 {len(hosts)} 个候选资产加入主动测试作用域。"
     if action.action == "reflect":
         return "正在让 LLM 基于工具结果生成假设和下一步策略。"
     if action.action == "generate_report":

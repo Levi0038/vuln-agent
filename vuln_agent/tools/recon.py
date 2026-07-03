@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
+from vuln_agent.analysis.json_schema import infer_json_schema_summary
 from vuln_agent.safety import RiskLevel
 from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolErrorType, ToolResult, ToolSpec
 
@@ -43,6 +44,7 @@ class WebProbeTool(BaseTool):
         parsed = urlparse(url)
         server = response.headers.get("server")
         content_type = response.headers.get("content-type")
+        response_schema = infer_json_schema_summary(body_text) if looks_like_json_response(content_type, body_text) else None
         output = {
             "assets": [
                 {
@@ -75,6 +77,7 @@ class WebProbeTool(BaseTool):
                         "server": server,
                         "content_type": content_type,
                         "headers": dict(response.headers.items()),
+                        "response_schema": response_schema,
                     },
                     "confidence": 1.0,
                 }
@@ -317,6 +320,13 @@ def extract_title(body_text: str) -> str | None:
     if not match:
         return None
     return re.sub(r"\s+", " ", match.group(1)).strip()
+
+
+def looks_like_json_response(content_type: str | None, body_text: str) -> bool:
+    if content_type and "json" in content_type.lower():
+        return True
+    stripped = body_text.lstrip()
+    return stripped.startswith("{") or stripped.startswith("[")
 
 
 def parse_robots(body_text: str) -> dict[str, Any]:

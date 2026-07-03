@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from vuln_agent.analysis.feature_map import build_feature_map
+from vuln_agent.analysis.semantic_hints import build_semantic_hints_from_observations
 from vuln_agent.memory import MemoryStore
 
 
@@ -22,14 +24,18 @@ def build_llm_safe_context(store: MemoryStore, run_id: str) -> dict[str, Any]:
         else:
             row = store.fetch_one(f"SELECT COUNT(*) AS count FROM {table} WHERE run_id = ?", (run_id,))
         counts[table] = int(row["count"] if row else 0)
-    return {
+    context = {
         "counts": counts,
         "recent_tool_results": fetch_recent_tool_results(store, run_id),
         "attack_surface_hints": fetch_attack_surface_hints(store, run_id),
         "asset_hints": fetch_asset_hints(store, run_id),
         "finding_summaries": fetch_finding_summaries(store, run_id),
         "false_positive_memory": fetch_false_positive_memory(store, run_id),
+        "imported_requests": fetch_imported_request_summaries(store, run_id),
+        "semantic_hints": fetch_semantic_hints(store, run_id),
     }
+    context["feature_map"] = build_feature_map(context)
+    return context
 
 
 def build_tool_catalog(registry: Any) -> list[dict[str, Any]]:
@@ -155,6 +161,7 @@ def derive_reasoning_cues(
     ]
     asset_hints = safe_context.get("asset_hints") if isinstance(safe_context.get("asset_hints"), dict) else {}
     candidate_assets = asset_hints.get("candidate_assets") if isinstance(asset_hints.get("candidate_assets"), list) else []
+    feature_map = safe_context.get("feature_map") if isinstance(safe_context.get("feature_map"), list) else []
     findings = safe_context.get("finding_summaries")
     finding_items = findings if isinstance(findings, list) else []
     tool_results = safe_context.get("recent_tool_results")
@@ -175,6 +182,9 @@ def derive_reasoning_cues(
         cues.append("当前资产面较窄；如果目标是域名，应考虑 asset_discovery 查询子域名和测绘平台候选资产。")
     if candidate_assets:
         cues.append("已发现 candidate 资产；不要直接主动测试，应先让用户筛选或只做被动验证。")
+    if feature_map:
+        names = "、".join(str(item.get("name") or "") for item in feature_map[:6] if isinstance(item, dict))
+        cues.append(f"已建立功能点地图：{names}；下一步应围绕具体功能点设计实验，而不是按漏洞模板泛扫。")
     if endpoints and any(any(token in url.lower() for token in ("login", "auth", "student", "teacher")) for url in endpoints):
         cues.append("已发现登录或身份相关入口，下一步应考虑认证上下文、Burp/HAR 导入或权限类验证。")
     if endpoints and any("upload" in url.lower() for url in endpoints):
@@ -370,7 +380,7 @@ def fetch_asset_hints(store: MemoryStore, run_id: str) -> dict[str, Any]:
     candidate_rows = fetch_all(
         store,
         """
-        SELECT host, ip, port, scheme, source
+        SELECT id, host, ip, port, scheme, source
         FROM assets
         WHERE run_id = ? AND scope_status = 'candidate'
         ORDER BY id DESC
@@ -381,7 +391,7 @@ def fetch_asset_hints(store: MemoryStore, run_id: str) -> dict[str, Any]:
     in_scope_rows = fetch_all(
         store,
         """
-        SELECT host, ip, port, scheme, source
+        SELECT id, host, ip, port, scheme, source
         FROM assets
         WHERE run_id = ? AND scope_status = 'in_scope'
         ORDER BY id DESC
@@ -418,6 +428,61 @@ def fetch_false_positive_memory(store: MemoryStore, run_id: str) -> list[dict[st
         """,
         (run_id,),
     )
+
+
+def fetch_imported_request_summaries(store: MemoryStore, run_id: str) -> list[dict[str, Any]]:
+    rows = fetch_all(
+        store,
+        """
+        SELECT value_json
+        FROM observations
+        WHERE run_id = ? AND type = 'imported_http_request'
+        ORDER BY id DESC
+        LIMIT 40
+        """,
+        (run_id,),
+    )
+    summaries = []
+    for row in rows:
+        value = load_json(row.get("value_json"))
+        headers = value.get("headers") if isinstance(value.get("headers"), dict) else {}
+        summaries.append(
+            {
+                "endpoint_id": value.get("endpoint_id"),
+                "method": value.get("method"),
+                "url": value.get("url"),
+                "has_cookie": any(str(name).lower() == "cookie" for name in headers),
+                "has_authorization": any(str(name).lower() == "authorization" for name in headers),
+                "has_body": bool(value.get("body")),
+                "source": "imported_http_request",
+            }
+        )
+    return summaries
+
+
+def fetch_semantic_hints(store: MemoryStore, run_id: str) -> dict[str, Any]:
+    rows = fetch_all(
+        store,
+        """
+        SELECT source_tool, type, value_json, confidence
+        FROM observations
+        WHERE run_id = ?
+        ORDER BY id DESC
+        LIMIT 100
+        """,
+        (run_id,),
+    )
+    observations = []
+    for row in rows:
+        observations.append(
+            {
+                "source_tool": row.get("source_tool"),
+                "type": row.get("type"),
+                "value": load_json(row.get("value_json")),
+                "confidence": row.get("confidence"),
+            }
+        )
+    return build_semantic_hints_from_observations(observations)
 
 
 def build_verification_steps(title: str, url: str, evidence: dict[str, Any]) -> list[str]:

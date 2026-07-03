@@ -18,6 +18,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     render_config(lines, report)
     render_assets(lines, report)
     render_endpoints(lines, report)
+    render_feature_research(lines, report)
     render_findings(lines, report)
     render_feedback(lines, report)
     render_tool_runs(lines, report)
@@ -103,6 +104,52 @@ def render_endpoints(lines: list[str], report: dict[str, Any]) -> None:
             "",
         ]
     )
+
+
+def render_feature_research(lines: list[str], report: dict[str, Any]) -> None:
+    feature_research = report.get("feature_research") if isinstance(report.get("feature_research"), dict) else {}
+    features = feature_research.get("features") if isinstance(feature_research.get("features"), list) else []
+    lines.extend(["## 功能点研究", ""])
+    if not features:
+        lines.extend(["No feature map was derived from the current evidence.", ""])
+        return
+    for feature in features[:12]:
+        if not isinstance(feature, dict):
+            continue
+        lines.extend(
+            [
+                f"### {feature.get('name') or '未知功能'}",
+                "",
+                f"- Feature ID: `{feature.get('feature_id')}`",
+                f"- Category: `{feature.get('category')}`",
+                f"- Confidence: `{feature.get('confidence')}`",
+                f"- Auth Required Guess: `{feature.get('auth_required_guess')}`",
+                f"- State Changing Guess: `{feature.get('state_changing_guess')}`",
+                f"- Parameters: {format_list(feature.get('parameters', []))}",
+                "",
+            ]
+        )
+        evidence = feature.get("evidence") if isinstance(feature.get("evidence"), list) else []
+        if evidence:
+            lines.append("Evidence:")
+            for item in evidence[:5]:
+                lines.append(f"- {item}")
+            lines.append("")
+        endpoints = feature.get("endpoints") if isinstance(feature.get("endpoints"), list) else []
+        if endpoints:
+            render_table(
+                lines,
+                ["Method", "URL", "Source"],
+                [
+                    [
+                        endpoint.get("method", ""),
+                        endpoint.get("url", ""),
+                        endpoint.get("source", ""),
+                    ]
+                    for endpoint in endpoints[:5]
+                    if isinstance(endpoint, dict)
+                ],
+            )
 
 
 def render_findings(lines: list[str], report: dict[str, Any]) -> None:
@@ -222,6 +269,12 @@ def render_failures(lines: list[str], report: dict[str, Any]) -> None:
                 f"- `{item['tool_name']}` status `{item['status']}` error `{item.get('error_type') or '-'}`"
             )
         lines.append("")
+    if failures.get("running_tools"):
+        lines.append("### Running Tools")
+        lines.append("")
+        for item in failures["running_tools"]:
+            lines.append(f"- `{item['tool_name']}` status `{item['status']}`")
+        lines.append("")
     if failures["failed_workflow_steps"]:
         lines.append("### Failed Workflow Steps")
         lines.append("")
@@ -234,7 +287,12 @@ def render_failures(lines: list[str], report: dict[str, Any]) -> None:
         for item in failures["limitations"]:
             lines.append(f"- {item}")
         lines.append("")
-    if not failures["failed_tools"] and not failures["failed_workflow_steps"] and not failures["limitations"]:
+    if (
+        not failures["failed_tools"]
+        and not failures.get("running_tools")
+        and not failures["failed_workflow_steps"]
+        and not failures["limitations"]
+    ):
         lines.append("No tool failures or explicit limitations were recorded.")
         lines.append("")
 

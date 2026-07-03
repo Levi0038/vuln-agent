@@ -2,11 +2,12 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from vuln_agent.cli import app
+from vuln_agent.cli import app, scope_from_metadata
 from vuln_agent.config import load_config
 from vuln_agent.memory import MemoryStore
-from vuln_agent.runs import create_run
-from vuln_agent.safety import build_scope
+from vuln_agent.runs import create_run, load_run
+from vuln_agent.safety import build_scope, classify_discovered_url
+from vuln_agent.safety.scope import AssetScopeStatus
 from helpers import start_server
 
 
@@ -43,6 +44,9 @@ def test_asset_scope_command_updates_candidate_asset(tmp_path: Path) -> None:
     assert result.exit_code == 0
     row = store.fetch_one("SELECT scope_status FROM assets WHERE id = ?", (asset_id,))
     assert row == {"scope_status": "in_scope"}
+    promoted_config = load_config(config_path, project_root=tmp_path)
+    promoted_scope = scope_from_metadata(load_run(record.run_id, promoted_config))
+    assert classify_discovered_url("https://candidate.example.net", promoted_scope) == AssetScopeStatus.IN_SCOPE
 
 
 def test_tools_command_lists_registered_tools() -> None:

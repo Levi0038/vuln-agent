@@ -38,6 +38,7 @@ from vuln_agent.reporting import build_report_data, write_json_report, write_mar
 from vuln_agent.runs import create_run, load_run
 from vuln_agent.safety import RateLimit, RiskPolicy, ScopeError, build_scope
 from vuln_agent.safety.scope import Scope, Target
+from vuln_agent.scope_promotion import promote_assets_to_scope
 from vuln_agent.tools import ToolCallContext, ToolExecutor, default_registry
 
 
@@ -213,13 +214,16 @@ def print_agent_summary(result: AgentRunResult) -> None:
 
     limitation_items = failures.get("limitations", []) if isinstance(failures, dict) else []
     failed_tools = failures.get("failed_tools", []) if isinstance(failures, dict) else []
-    if failed_tools or limitation_items:
+    running_tools = failures.get("running_tools", []) if isinstance(failures, dict) else []
+    if failed_tools or limitation_items or running_tools:
         console.print("[yellow]限制与失败：[/yellow]")
         for item in failed_tools[:5]:
             reason = item.get("message") or item.get("error_type") or item.get("status")
             console.print(
                 f"- 工具 {item.get('tool_name')} 未完成，原因：{reason}"
             )
+        for item in running_tools[:3]:
+            console.print(f"- 工具 {item.get('tool_name')} 仍处于 running 状态，可能仍在执行或上次会话中断。")
         for item in limitation_items[:5]:
             console.print(f"- {item}")
 
@@ -402,68 +406,83 @@ def build_next_step_suggestions(
     report_data: dict[str, Any],
     observations: list[Any],
 ) -> list[str]:
-    suggestions = []
-    endpoints = report_data.get("endpoints", {})
-    endpoint_items = endpoints.get("items", []) if isinstance(endpoints.get("items"), list) else []
-    endpoint_urls = [str(item.get("url") or "").lower() for item in endpoint_items if isinstance(item, dict)]
-    findings = report_data.get("findings", {})
-    finding_items = findings.get("items", []) if isinstance(findings.get("items"), list) else []
-    failures = report_data.get("failures_and_limitations", {})
-    failed_tools = failures.get("failed_tools", []) if isinstance(failures, dict) else []
+    _ = observations
+    return build_llm_insight_suggestions(report_data)
 
-    limitation_text = "\n".join(
-        str(item) for item in failures.get("limitations", []) if isinstance(failures, dict)
-    ).lower()
-    if "nuclei broad template scanning was deferred" in limitation_text or "nuclei 泛模板扫描已延期" in limitation_text:
-        if not any("llm_payload_probe" == item.get("tool_name") for item in failed_tools if isinstance(item, dict)):
-            suggestions.append("如需模板扫描，可以指定少量 nuclei 模板；当前交互模式优先使用 LLM 生成的精确 payload probe。")
-    elif any("nuclei" == item.get("tool_name") for item in failed_tools if isinstance(item, dict)):
-        suggestions.append("nuclei 本轮未完整跑完，可以下一轮只对少量高价值路径或指定模板重试。")
-    business_logic_denied = any(
-        item.get("tool_name") == "business_logic" and item.get("error_type") == "permission_denied"
-        for item in failed_tools
-        if isinstance(item, dict)
+
+def build_llm_insight_suggestions(report_data: dict[str, Any]) -> list[str]:
+    insights = report_data.get("agent_insights")
+    if not isinstance(insights, dict) or insights.get("source") != "llm_reflection":
+        return []
+    suggestions = []
+    next_steps = insights.get("next_steps") if isinstance(insights.get("next_steps"), list) else []
+    hypotheses = insights.get("hypotheses") if isinstance(insights.get("hypotheses"), list) else []
+    adjustments = (
+        insights.get("false_positive_adjustments")
+        if isinstance(insights.get("false_positive_adjustments"), list)
+        else []
     )
-    if business_logic_denied:
-        suggestions.append(
-            "business_logic 是内置工具，但它需要至少两个认证身份配置，"
-            "例如两个测试账号的 Cookie/auth header，才能比较 IDOR、越权和业务逻辑差异。"
+    for item in next_steps:
+        text = normalize_summary_line(item)
+        if text:
+            suggestions.append(text)
+    for item in hypotheses:
+        text = normalize_summary_line(item)
+        if text:
+            suggestions.append(f"围绕假设继续验证：{text}")
+    for item in adjustments:
+        text = normalize_summary_line(item)
+        if text:
+            suggestions.append(f"误报规避：{text}")
+    return dedupe_summary_lines(suggestions)[:6]
+
+
+def normalize_summary_line(value: Any) -> str:
+    text = " ".join(str(value or "").split())
+    if not text or is_internal_reflection_failure(text):
+        return ""
+    return compact_url(text, 160)
+
+
+def is_internal_reflection_failure(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "llm reflection output was not valid json",
+            "llm reflection returned a non-object value",
+            "continue with stored findings and conservative validation",
+            "continue conservatively",
+            "raw_output_preview",
         )
-    elif any(any(token in url for token in ("login", "auth", "student", "teacher")) for url in endpoint_urls):
-        suggestions.append("发现登录/身份相关入口；没有认证上下文时，先聚焦公开接口、反射类问题和安全配置。")
-    if any("upload" in url for url in endpoint_urls):
-        suggestions.append("发现上传相关路径，可以继续做低风险文件上传验证：后缀、Content-Type、路径回显和可访问性。")
-    if any("/api/" in url or "graphql" in url for url in endpoint_urls):
-        suggestions.append("发现 API/GraphQL 攻击面，可以继续做未授权访问、Mass Assignment、GraphQL introspection 检测。")
-    if finding_items:
-        suggestions.append("对当前 finding 使用 LLM 生成的低风险 payload probe 逐条复核，确认可复现性和上下文。")
-    if any(
-        isinstance(item, dict)
-        and item.get("type") == "second_stage_plan"
-        and isinstance(item.get("value"), dict)
-        and item["value"].get("needs_auth_context")
-        for item in observations
-    ):
-        suggestions.append("二阶段计划需要认证上下文，提供测试账号或抓包后能继续深入权限类漏洞。")
-    return suggestions[:6]
+    )
+
+
+def dedupe_summary_lines(values: list[str]) -> list[str]:
+    result = []
+    seen = set()
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
 
 
 def build_quick_replies(report_data: dict[str, Any]) -> list[str]:
-    findings = report_data.get("findings", {})
-    finding_items = findings.get("items", []) if isinstance(findings.get("items"), list) else []
-    assets = report_data.get("assets", {})
-    by_scope = assets.get("by_scope", {}) if isinstance(assets.get("by_scope"), dict) else {}
-    replies = []
-    if any(
-        isinstance(item, dict)
-        and any(token in str(item.get("title", "")).lower() for token in ("xss", "sql", "xxe", "ssrf", "redirect"))
-        for item in finding_items
-    ):
-        replies.append("继续用 LLM payload probe 复核这个疑似漏洞")
-    if int(by_scope.get("candidate", 0) or 0):
-        replies.append("列出候选资产并让我筛选哪些可以主动测试")
-    replies.extend(["只做公开接口未授权检测", "生成正式报告"])
-    return replies[:4]
+    insights = report_data.get("agent_insights")
+    if not isinstance(insights, dict) or insights.get("source") != "llm_reflection":
+        return []
+    replies = insights.get("quick_replies")
+    if not isinstance(replies, list):
+        return []
+    return dedupe_summary_lines(
+        [compact_url(text, 60) for item in replies if (text := normalize_summary_line(item))]
+    )[:4]
+
+
+def build_insight_quick_replies(report_data: dict[str, Any]) -> list[str]:
+    return build_quick_replies(report_data)
 
 
 def print_agent_progress(event: dict[str, Any]) -> None:
@@ -839,8 +858,17 @@ def asset_scope(
 
     store = MemoryStore(db_path)
     store.initialize()
+    metadata = load_run(run_id, app_config)
     try:
-        store.update_asset_scope_status_for_run(run_id, asset_id, scope_status)
+        if scope_status == "in_scope":
+            promote_assets_to_scope(
+                store=store,
+                run_id=run_id,
+                metadata=metadata,
+                asset_ids=[asset_id],
+            )
+        else:
+            store.update_asset_scope_status_for_run(run_id, asset_id, scope_status)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=2) from exc
