@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -87,7 +88,7 @@ class NmapTool(BaseTool):
         return {"target": normalized_target, "ports": ports, "url": f"{scheme}://{normalized_target}"}
 
     def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
-        executable = find_executable("nmap")
+        executable = find_nmap(os.getenv("NMAP_PATH"))
         if not executable:
             return ToolResult.error(ToolErrorType.TOOL_MISSING, "nmap not found.")
 
@@ -95,11 +96,11 @@ class NmapTool(BaseTool):
             executable,
             "-sV",
             "-Pn",
+            *nmap_port_args(tool_input["ports"]),
             "-oX",
             "-",
             tool_input["target"],
         ]
-        command[3:3] = nmap_port_args(tool_input["ports"])
         completed = run_command(command, self.spec.timeout_seconds)
         if completed.returncode != 0:
             return ToolResult.error(
@@ -120,8 +121,203 @@ class NmapTool(BaseTool):
         return ToolResult.ok(output=parsed, stdout=completed.stdout, stderr=completed.stderr)
 
 
+class PortScanTool(BaseTool):
+    spec = ToolSpec(
+        name="port_scan",
+        description="Use masscan for fast open-port discovery, then nmap for service/version enrichment.",
+        risk_level=RiskLevel.ACTIVE,
+        timeout_seconds=180,
+        requires_approval=True,
+        active_target_required=True,
+    )
+
+    def validate_input(self, raw_input: dict[str, Any]) -> dict[str, Any]:
+        target = str(raw_input.get("target") or raw_input.get("host") or "").strip()
+        scheme = str(raw_input.get("scheme", "https")).strip() or "https"
+        if not target:
+            url = raw_input.get("url")
+            parsed = urlparse(str(url)) if url else None
+            target = parsed.hostname if parsed else ""
+            if parsed and parsed.scheme:
+                scheme = parsed.scheme
+        if not target:
+            raise ValueError("target, host, or url is required.")
+        ports = normalize_nmap_ports(raw_input.get("ports", raw_input.get("port_profile", "web")))
+        rate = max(1, min(int(raw_input.get("masscan_rate", 1000)), 10000))
+        timeout_seconds = max(10, min(int(raw_input.get("timeout_seconds", self.spec.timeout_seconds)), 3600))
+        return {
+            "target": target.lower().rstrip("."),
+            "ports": ports,
+            "masscan_rate": rate,
+            "timeout_seconds": timeout_seconds,
+            "masscan_path": clean_string(raw_input.get("masscan_path")) or os.getenv("MASSCAN_PATH"),
+            "nmap_path": clean_string(raw_input.get("nmap_path")) or os.getenv("NMAP_PATH"),
+            "url": f"{scheme}://{target.lower().rstrip('.')}",
+        }
+
+    def run(self, tool_input: dict[str, Any], context: ToolCallContext) -> ToolResult:
+        masscan = find_masscan(tool_input.get("masscan_path"))
+        nmap = find_nmap(tool_input.get("nmap_path"))
+        target = tool_input["target"]
+        ports = tool_input["ports"]
+        observations: list[dict[str, Any]] = []
+        assets: list[dict[str, Any]] = []
+        timeout_seconds = int(tool_input["timeout_seconds"])
+        masscan_used = False
+        nmap_enriched = False
+        open_ports: list[int] = []
+        stdout_parts: list[str] = []
+        stderr_parts: list[str] = []
+
+        if masscan:
+            masscan_used = True
+            command = build_masscan_command(masscan, target, ports, int(tool_input["masscan_rate"]))
+            completed = run_command(command, timeout_seconds)
+            stdout_parts.append(completed.stdout)
+            stderr_parts.append(completed.stderr)
+            if completed.returncode != 0:
+                observations.append(
+                    {
+                        "type": "port_scan_warning",
+                        "value": {"stage": "masscan", "message": f"masscan exited with code {completed.returncode}"},
+                        "confidence": 0.8,
+                    }
+                )
+            else:
+                open_ports = parse_masscan_open_ports(completed.stdout, target)
+                for port in open_ports:
+                    observations.append(
+                        {
+                            "type": "masscan_open_port",
+                            "value": {"target": target, "port": port, "protocol": "tcp"},
+                            "confidence": 0.9,
+                        }
+                    )
+
+        if not masscan or not open_ports:
+            if not nmap:
+                message = "masscan and nmap are both unavailable." if not masscan else "masscan found no open ports and nmap is unavailable."
+                return ToolResult.error(
+                    ToolErrorType.TOOL_MISSING,
+                    message,
+                    output={
+                        "observations": [
+                            *observations,
+                            port_scan_summary(target, ports, open_ports, masscan_used, nmap_enriched),
+                        ]
+                    },
+                    stdout="\n".join(stdout_parts),
+                    stderr="\n".join(stderr_parts),
+                )
+            nmap_result = run_nmap_scan(nmap, target, ports, timeout_seconds)
+            stdout_parts.append(nmap_result.stdout)
+            stderr_parts.append(nmap_result.stderr)
+            if nmap_result.returncode != 0:
+                return ToolResult.error(
+                    ToolErrorType.UNKNOWN,
+                    f"nmap exited with code {nmap_result.returncode}",
+                    output={"observations": [*observations, port_scan_summary(target, ports, open_ports, masscan_used, nmap_enriched)]},
+                    stdout="\n".join(stdout_parts),
+                    stderr="\n".join(stderr_parts),
+                )
+            parsed = parse_nmap_xml(nmap_result.stdout, target)
+            assets.extend(parsed.get("assets", []))
+            observations.extend(parsed.get("observations", []))
+            open_ports = sorted({int(asset["port"]) for asset in assets if isinstance(asset.get("port"), int)})
+            nmap_enriched = True
+        elif nmap:
+            enriched_ports = ",".join(str(port) for port in sorted(open_ports))
+            nmap_result = run_nmap_scan(nmap, target, enriched_ports, timeout_seconds)
+            stdout_parts.append(nmap_result.stdout)
+            stderr_parts.append(nmap_result.stderr)
+            if nmap_result.returncode == 0:
+                parsed = parse_nmap_xml(nmap_result.stdout, target)
+                assets.extend(parsed.get("assets", []))
+                observations.extend(parsed.get("observations", []))
+                nmap_enriched = True
+            else:
+                observations.append(
+                    {
+                        "type": "port_scan_warning",
+                        "value": {"stage": "nmap", "message": f"nmap exited with code {nmap_result.returncode}"},
+                        "confidence": 0.8,
+                    }
+                )
+
+        assets = merge_port_assets(target, assets, open_ports, masscan_used, nmap_enriched)
+        observations.append(port_scan_summary(target, ports, open_ports, masscan_used, nmap_enriched))
+        return ToolResult.ok(
+            output={"assets": assets, "observations": observations},
+            stdout="\n".join(part for part in stdout_parts if part),
+            stderr="\n".join(part for part in stderr_parts if part),
+        )
+
+
 def find_executable(name: str) -> str | None:
     return shutil.which(name)
+
+
+def find_nmap(configured: str | None = None) -> str | None:
+    if configured and Path(configured).is_file():
+        return str(Path(configured))
+    return find_executable("nmap")
+
+
+def find_masscan(configured: str | None = None) -> str | None:
+    candidates = []
+    if configured:
+        candidates.append(Path(configured))
+    env_path = os.getenv("MASSCAN_PATH")
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.extend(
+        [
+            Path("D:/ctf/tools/信息收集/masscan-master/bin/masscan.exe"),
+            Path("D:/ctf/tools/信息收集/masscan-master/bin/masscan"),
+            Path("D:/ctf/tools/web/masscan/masscan.exe"),
+            Path("D:/ctf/tools/pentest testing/masscan/masscan.exe"),
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return find_executable("masscan")
+
+
+def build_masscan_command(executable: str, target: str, ports: str, rate: int) -> list[str]:
+    return [
+        executable,
+        target,
+        *masscan_port_args(ports),
+        "--rate",
+        str(rate),
+        "--wait",
+        "0",
+        "--open-only",
+        "--output-format",
+        "list",
+        "--output-filename",
+        "-",
+    ]
+
+
+def masscan_port_args(ports: str) -> list[str]:
+    if ports.startswith("top-"):
+        return ["--top-ports", ports.removeprefix("top-")]
+    return ["-p", ports]
+
+
+def run_nmap_scan(executable: str, target: str, ports: str, timeout_seconds: int) -> subprocess.CompletedProcess[str]:
+    command = [
+        executable,
+        "-sV",
+        "-Pn",
+        *nmap_port_args(ports),
+        "-oX",
+        "-",
+        target,
+    ]
+    return run_command(command, timeout_seconds)
 
 
 def normalize_nmap_ports(value: Any) -> str:
@@ -146,6 +342,108 @@ def nmap_port_args(ports: str) -> list[str]:
         if count.isdigit():
             return ["--top-ports", count]
     return ["-p", ports]
+
+
+def parse_masscan_open_ports(output: str, target: str) -> list[int]:
+    ports = set()
+    for line in output.splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        json_port = parse_masscan_json_line(cleaned, target)
+        if json_port is not None:
+            ports.add(json_port)
+            continue
+        for pattern in (
+            r"open\s+tcp\s+(\d+)",
+            r"Discovered\s+open\s+port\s+(\d+)/tcp",
+            r"Host:\s+\S+\s+\(\S+\)\s+Ports:\s+(\d+)/open/tcp",
+        ):
+            match = re.search(pattern, cleaned, re.I)
+            if match:
+                ports.add(int(match.group(1)))
+                break
+    return sorted(ports)
+
+
+def parse_masscan_json_line(line: str, target: str) -> int | None:
+    if not line.startswith("{"):
+        return None
+    try:
+        item = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    ip = str(item.get("ip") or item.get("host") or "")
+    if ip and ip not in {target, ""}:
+        pass
+    ports = item.get("ports")
+    if isinstance(ports, list) and ports:
+        port = ports[0].get("port") if isinstance(ports[0], dict) else None
+        if isinstance(port, int):
+            return port
+    port = item.get("port")
+    return int(port) if isinstance(port, int) else None
+
+
+def merge_port_assets(
+    target: str,
+    nmap_assets: list[dict[str, Any]],
+    open_ports: list[int],
+    masscan_used: bool,
+    nmap_enriched: bool,
+) -> list[dict[str, Any]]:
+    by_port = {
+        int(asset["port"]): dict(asset)
+        for asset in nmap_assets
+        if isinstance(asset.get("port"), int)
+    }
+    assets = []
+    for port in sorted(set(open_ports) | set(by_port)):
+        asset = by_port.get(
+            port,
+            {
+                "host": target,
+                "ip": None,
+                "port": port,
+                "service": "unknown",
+                "tech": {},
+            },
+        )
+        tech = asset.get("tech") if isinstance(asset.get("tech"), dict) else {}
+        asset["tech"] = {
+            **tech,
+            "discovered_by": "masscan" if masscan_used else "nmap",
+            "enriched_by": "nmap" if nmap_enriched and port in by_port else None,
+        }
+        assets.append(asset)
+    return assets
+
+
+def port_scan_summary(
+    target: str,
+    ports: str,
+    open_ports: list[int],
+    masscan_used: bool,
+    nmap_enriched: bool,
+) -> dict[str, Any]:
+    return {
+        "type": "port_scan_result",
+        "value": {
+            "target": target,
+            "requested_ports": ports,
+            "open_ports": sorted(open_ports),
+            "masscan_used": masscan_used,
+            "nmap_enriched": nmap_enriched,
+        },
+        "confidence": 0.95 if open_ports else 0.75,
+    }
+
+
+def clean_string(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def find_pd_httpx() -> str | None:

@@ -1033,7 +1033,11 @@ def recon(
     ] = None,
     external_tools: Annotated[
         bool,
-        typer.Option("--external-tools", help="Also run optional external tools such as httpx/nmap."),
+        typer.Option("--external-tools", help="Also run optional external tools such as httpx/port_scan."),
+    ] = False,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved", help="Approve active external reconnaissance such as port_scan."),
     ] = False,
 ) -> None:
     """Run stage 4 low-risk reconnaissance tools for a scan run."""
@@ -1053,11 +1057,16 @@ def recon(
         run_id=run_id,
         run_dir=Path(str(metadata["run_dir"])),
         scope=scope_from_metadata(metadata),
+        approved=approved,
     )
     executor = ToolExecutor(
         registry=default_registry(),
         store=store,
-        risk_policy=RiskPolicy.from_config(app_config.safety),
+        risk_policy=RiskPolicy(
+            allow_passive=True,
+            allow_active=approved,
+            allow_intrusive=False,
+        ),
     )
 
     tool_inputs = [
@@ -1070,7 +1079,7 @@ def recon(
         tool_inputs.append(("tls_probe", {"url": target_url}))
     if external_tools:
         tool_inputs.append(("pd_httpx", {"url": target_url}))
-        tool_inputs.append(("nmap", {"url": target_url}))
+        tool_inputs.append(("port_scan", {"url": target_url}))
 
     table = Table(title="Recon Results")
     table.add_column("Tool")

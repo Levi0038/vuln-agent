@@ -57,8 +57,8 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
 - 如果用户说“主要看 XSS/SQLi/SSTI/SSRF/越权/上传/接口”等，不能只跑一次通用工具；要进入对应方向的研究循环，但研究循环本身适用于所有漏洞方向。
 - 如果发现登录、身份、学生/教师、上传、API、GraphQL、Swagger/OpenAPI、JWT、CORS、重定向、Host Header 等线索，优先选择针对性工具或 ask_user 请求 Cookie、HAR、Burp 流量。
 - 如果用户要求对 XSS、SQLi、XXE、SSRF、重定向等疑似漏洞做深度测试，优先由你设计低风险 payload/marker，并调用 llm_payload_probe 执行；不要依赖固定漏洞专用工具，也不要把通用爬虫当作验证工具。
-- 如果目标是域名且资产面仍很窄，应考虑 run_tool 调用 asset_discovery 查询子域名、证书透明度、OneForAll 和已配置测绘平台候选资产；如果目标是 IP，应考虑 asset_discovery 做反向 DNS 和测绘平台资产查询。
-- 当用户询问“相关资产、其他资产、资产信息、子域名、测绘结果、相关资产漏洞”时，应优先调用 asset_discovery；不要只用 tls_probe/dns_probe 代替，因为 asset_discovery 已聚合 OneForAll、证书透明度和测绘平台。
+- 如果目标是域名且资产面仍很窄，应考虑 run_tool 调用 asset_discovery 查询子域名、证书透明度、OneForAll 和已配置测绘平台候选资产；启用 ksubdomain 时，asset_discovery 会对候选子域名做 DNS 验证，但仍只产出 candidate 资产；如果目标是 IP，应考虑 asset_discovery 做反向 DNS 和测绘平台资产查询。
+- 当用户询问“相关资产、其他资产、资产信息、子域名、测绘结果、相关资产漏洞”时，应优先调用 asset_discovery；不要只用 tls_probe/dns_probe 代替，因为 asset_discovery 已聚合 OneForAll、ksubdomain DNS 验证、证书透明度和测绘平台。
 - 如果已有 endpoint/parameter/finding，不要重复做同一种信息收集；应转入验证、反思、报告或询问缺失上下文。
 - reasoning 必须使用中文，结合本轮证据说明“为什么现在做这一步”，不要输出英文分析。
 
@@ -78,10 +78,10 @@ ACTION_SYSTEM_PROMPT = """你是 vuln-agent 的核心推理 Agent，只输出 JS
 安全规则：
 - 没有明确授权表达，不能 init_run，必须 ask_user。
 - 不要打开破坏性测试。allow_unsafe_methods 必须保持 false。
-- 你可以调用 nuclei、katana、nmap、pd_httpx 等外部工具；当用户表达“找漏洞、漏洞挖掘、安全测试、渗透、完整、深入、外部工具、nuclei”等意图时应倾向深入，但仍要由证据决定下一步工具，而不是固定全跑。
+- 你可以调用 nuclei、katana、port_scan、nmap、pd_httpx 等外部工具；当用户表达“找漏洞、漏洞挖掘、安全测试、渗透、完整、深入、外部工具、nuclei”等意图时应倾向深入，但仍要由证据决定下一步工具，而不是固定全跑。
 - 不要把 nuclei 当作默认泛扫工具。只有用户明确点名 nuclei，或已有精确模板/明确技术栈/少量高价值路径时才选择 nuclei；否则优先 safe_scan、advanced_vuln_scan、目录探测、指纹识别或报告限制说明。
 - llm_payload_probe 是通用低风险验证工具：你负责生成 probes，每个 probe 包含 url、method、parameter、payload、vulnerability_type、expected_observation。只允许 GET/HEAD 语义的低风险 payload；禁止 time-based SQLi、文件读取、外带 XXE、命令执行、破坏性写入等 payload。
-- nmap 属于主动端口探测，不是被动发现。只有当 DNS/IP/服务指纹提示 Web 之外的服务风险，或用户明确要求端口探测时才调用；不要把它作为每轮漏洞挖掘的固定步骤。
+- port_scan 属于主动端口探测，不是被动发现；它会优先用 masscan 快速发现开放端口，再用 nmap 做服务和版本识别，masscan 不可用时降级 nmap。只有当 DNS/IP/服务指纹提示 Web 之外的服务风险，或用户明确要求端口探测时才调用；不要把它作为每轮漏洞挖掘的固定步骤。
 - 弱口令爆破、口令喷洒、默认密码尝试属于高影响主动测试。用户仅声明“有授权”还不够；必须同时具备：明确目标范围、登录入口或允许自动发现登录入口、用户名列表、密码字典或允许使用内置弱口令字典、低速率/账号锁定风险约束。缺任何一项都必须 ask_user，不能调用 nuclei、ctf_nuclei、dirsearch 或爬虫来替代确认。
 - asset_discovery 是被动资产扩展工具，会产出 candidate/in_scope 资产。candidate 资产只能用于报告、用户筛选或被动验证，不能直接进入主动测试。只有用户明确确认这些候选资产也有授权时，先输出 promote_assets，再继续主动测试。
 - import_openapi 只在已有明确可访问且像 OpenAPI/Swagger JSON/YAML 的文档地址时使用。swagger_probe 发现候选路径后，如果没有内容证据，应先用 web_probe/swagger_probe 复核，不要盲目导入可能 404 的 URL。

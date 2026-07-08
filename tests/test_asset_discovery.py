@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 from vuln_agent.config import load_config
@@ -54,6 +55,56 @@ def test_asset_discovery_parses_crtsh_and_persists_assets(tmp_path: Path, monkey
     assert execution.result.status == ToolStatus.OK
     assert rows == {"count": 2}
     assert json.loads(summary["value_json"])["asset_count"] == 2
+
+
+def test_asset_discovery_uses_ksubdomain_to_verify_candidates(tmp_path: Path, monkeypatch) -> None:
+    record, store, context, executor = make_context(tmp_path)
+    crtsh_json = json.dumps(
+        [
+            {"name_value": "api.example.com\nold.example.com"},
+        ]
+    )
+    fake_ksubdomain = tmp_path / "ksubdomain.exe"
+    fake_ksubdomain.write_text("fake", encoding="utf-8")
+    monkeypatch.setattr(asset_discovery, "http_get", lambda *args, **kwargs: crtsh_json)
+    monkeypatch.setattr(
+        asset_discovery.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="api.example.com => 192.0.2.10\n",
+            stderr="",
+        ),
+    )
+
+    execution = executor.execute(
+        "asset_discovery",
+        {
+            "domain": "example.com",
+            "sources": ["crtsh", "ksubdomain"],
+            "ksubdomain_path": str(fake_ksubdomain),
+            "max_results": 10,
+        },
+        context,
+    )
+
+    assets = execution.result.output["assets"]
+    summary = store.fetch_one(
+        """
+        SELECT value_json
+        FROM observations
+        WHERE run_id = ? AND type = 'asset_discovery_summary'
+        """,
+        (record.run_id,),
+    )
+    parsed_summary = json.loads(summary["value_json"])
+
+    assert execution.result.status == ToolStatus.OK
+    assert next(item for item in assets if item["host"] == "api.example.com")["dns_verified"] is True
+    assert next(item for item in assets if item["host"] == "api.example.com")["ip"] == "192.0.2.10"
+    assert next(item for item in assets if item["host"] == "old.example.com")["dns_verified"] is False
+    assert any(item["source"] == "ksubdomain" and item["count"] == 1 for item in parsed_summary["sources"])
 
 
 def test_asset_discovery_skips_unconfigured_mapping_platforms(tmp_path: Path, monkeypatch) -> None:

@@ -9,7 +9,7 @@ from vuln_agent.tools.base import BaseTool, ToolCallContext, ToolResult, ToolSpe
 from vuln_agent.tools.advanced_vuln import AdvancedVulnScanTool
 from vuln_agent.tools.business_logic import BusinessLogicTool
 from vuln_agent.tools.crawl import KatanaTool, PlaywrightCrawlerTool, SiteCrawlTool, SwaggerProbeTool
-from vuln_agent.tools.external import NmapTool, ProjectDiscoveryHttpxTool
+from vuln_agent.tools.external import NmapTool, PortScanTool, ProjectDiscoveryHttpxTool
 from vuln_agent.tools.llm_payload_probe import LLMPayloadProbeTool
 from vuln_agent.tools.nuclei import NucleiTool
 from vuln_agent.tools.plugins import load_plugin_tools
@@ -132,6 +132,7 @@ def default_registry() -> ToolRegistry:
     registry.register(KatanaTool())
     registry.register(ProjectDiscoveryHttpxTool())
     registry.register(NmapTool())
+    registry.register(PortScanTool())
     registry.register(NucleiTool())
     registry.register(LLMPayloadProbeTool())
     registry.register(SafeScanTool())

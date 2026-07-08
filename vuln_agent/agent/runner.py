@@ -691,7 +691,16 @@ def execute_tool_action(
         tool_input.setdefault("sources", discovery_config.get("sources", []))
         tool_input.setdefault("max_results", discovery_config.get("max_results", 200))
         tool_input.setdefault("oneforall_path", discovery_config.get("oneforall_path", ""))
+        tool_input.setdefault("ksubdomain_path", discovery_config.get("ksubdomain_path", ""))
+        tool_input.setdefault("ksubdomain", discovery_config.get("ksubdomain", {}))
         tool_input.setdefault("platforms", discovery_config.get("platforms", {}))
+    if tool_name == "port_scan":
+        port_scan_config = config.data.get("port_scan", {}) if isinstance(config.data.get("port_scan"), dict) else {}
+        tool_input.setdefault("ports", port_scan_config.get("default_ports", "web"))
+        tool_input.setdefault("masscan_path", port_scan_config.get("masscan_path", ""))
+        tool_input.setdefault("nmap_path", port_scan_config.get("nmap_path", ""))
+        tool_input.setdefault("masscan_rate", port_scan_config.get("masscan_rate", 1000))
+        tool_input.setdefault("timeout_seconds", port_scan_config.get("timeout_seconds", 180))
     if tool_name == "business_logic":
         endpoints = tool_input.get("endpoints")
         if not isinstance(endpoints, list) or not endpoints:

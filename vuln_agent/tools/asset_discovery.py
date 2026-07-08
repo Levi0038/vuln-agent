@@ -19,6 +19,7 @@ from vuln_agent.tools.recon import USER_AGENT
 DEFAULT_SOURCES = [
     "crtsh",
     "oneforall",
+    "ksubdomain",
     "hunter",
     "fofa",
     "quake",
@@ -44,7 +45,7 @@ HOST_PATTERN = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,
 class AssetDiscoveryTool(BaseTool):
     spec = ToolSpec(
         name="asset_discovery",
-        description="Discover related subdomains and Internet-exposure assets via crt.sh, OneForAll, and configured mapping platforms.",
+        description="Discover related subdomains and Internet-exposure assets via crt.sh, OneForAll, ksubdomain verification, and configured mapping platforms.",
         risk_level=RiskLevel.PASSIVE,
         timeout_seconds=60,
     )
@@ -66,6 +67,8 @@ class AssetDiscoveryTool(BaseTool):
             "sources": selected_sources,
             "max_results": max(1, min(int(raw_input.get("max_results", 200)), 1000)),
             "oneforall_path": clean_string(raw_input.get("oneforall_path")) or os.getenv("ONEFORALL_PATH"),
+            "ksubdomain_path": clean_string(raw_input.get("ksubdomain_path")) or os.getenv("KSUBDOMAIN_PATH"),
+            "ksubdomain": normalize_ksubdomain_config(raw_input.get("ksubdomain")),
             "platforms": normalize_platform_config(raw_input.get("platforms")),
         }
 
@@ -79,8 +82,11 @@ class AssetDiscoveryTool(BaseTool):
         observations: list[dict[str, Any]] = []
         source_results = []
 
-        for source in tool_input["sources"]:
-            if target_type == "ip" and source in {"crtsh", "oneforall"}:
+        ksubdomain_requested = "ksubdomain" in tool_input["sources"]
+        collection_sources = [source for source in tool_input["sources"] if source != "ksubdomain"]
+
+        for source in collection_sources:
+            if target_type == "ip" and source in {"crtsh", "oneforall", "ksubdomain"}:
                 result = SourceResult(source, [], f"{source} 只适用于域名目标，IP 目标已跳过。", skipped=True)
             elif target_type == "ip" and source == "reverse_dns":
                 result = query_reverse_dns(ip)
@@ -96,6 +102,20 @@ class AssetDiscoveryTool(BaseTool):
             all_assets.extend(result.assets)
 
         deduped_assets = dedupe_assets(all_assets, max_results)
+        if ksubdomain_requested:
+            if target_type == "ip":
+                verify_result = SourceResult("ksubdomain", [], "ksubdomain 只适用于域名目标，IP 目标已跳过。", skipped=True)
+            else:
+                verify_result = query_ksubdomain_verify(
+                    domain,
+                    deduped_assets,
+                    tool_input.get("ksubdomain_path"),
+                    tool_input.get("ksubdomain", {}),
+                    context,
+                    max_results,
+                )
+                deduped_assets = merge_ksubdomain_verified_assets(deduped_assets, verify_result.assets, max_results)
+            source_results.append(verify_result.to_observation())
         observations.append(
             {
                 "type": "asset_discovery_summary",
@@ -214,6 +234,53 @@ def query_oneforall(
         return SourceResult("oneforall", [], f"OneForAll 返回非零退出码：{completed.stderr[:300]}", skipped=True)
     assets = parse_oneforall_outputs(output_dir, domain, max_results)
     return SourceResult("oneforall", assets)
+
+
+def query_ksubdomain_verify(
+    domain: str,
+    candidates: list[dict[str, Any]],
+    ksubdomain_path: str | None,
+    config: dict[str, Any],
+    context: ToolCallContext,
+    max_results: int,
+) -> SourceResult:
+    if not bool(config.get("enabled", True)):
+        return SourceResult("ksubdomain", [], "ksubdomain 已禁用，跳过 DNS 验证。", skipped=True)
+    if str(config.get("mode") or "verify").lower() != "verify":
+        return SourceResult("ksubdomain", [], "当前仅支持 ksubdomain verify 模式，跳过。", skipped=True)
+    limited_candidates = [
+        str(asset.get("host") or "").lower().strip(".")
+        for asset in candidates
+        if is_related_host(str(asset.get("host") or ""), domain)
+    ]
+    limited_candidates = sorted(set(limited_candidates))[: int(config.get("max_verify", max_results))]
+    if not limited_candidates:
+        return SourceResult("ksubdomain", [], "没有可供 ksubdomain 验证的候选子域名。", skipped=True)
+    executable = resolve_ksubdomain_path(ksubdomain_path)
+    if executable is None:
+        return SourceResult("ksubdomain", [], "未找到 ksubdomain，已跳过。可设置 KSUBDOMAIN_PATH。", skipped=True)
+
+    output_dir = Path(context.run_dir) / "artifacts" / "ksubdomain"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    input_path = output_dir / f"{domain}.hosts.txt"
+    input_path.write_text("\n".join(limited_candidates) + "\n", encoding="utf-8")
+    command = build_ksubdomain_command(executable, input_path, config)
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=int(config.get("timeout_seconds", 60)),
+            check=False,
+        )
+    except Exception as exc:
+        return SourceResult("ksubdomain", [], f"ksubdomain 执行失败：{exc}", skipped=True)
+    if completed.returncode != 0:
+        return SourceResult("ksubdomain", [], f"ksubdomain 返回非零退出码：{completed.stderr[:300]}", skipped=True)
+    assets = parse_ksubdomain_output(completed.stdout, domain, max_results)
+    return SourceResult("ksubdomain", assets)
 
 
 def query_reverse_dns(ip: str) -> SourceResult:
@@ -411,12 +478,123 @@ def resolve_oneforall_path(configured: str | None) -> Path | None:
         [
             Path("D:/ctf/tools/web/OneForAll/oneforall.py"),
             Path("D:/ctf/tools/pentest testing/OneForAll/oneforall.py"),
+            Path("D:/ctf/tools/信息收集/OneForAll-0.4.5（子域名）/oneforall.py"),
         ]
     )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None
+
+
+def resolve_ksubdomain_path(configured: str | None) -> Path | None:
+    candidates = []
+    if configured:
+        candidates.append(Path(configured))
+    candidates.extend(
+        [
+            Path("D:/ctf/tools/web/ksubdomain/ksubdomain.exe"),
+            Path("D:/ctf/tools/pentest testing/ksubdomain/ksubdomain.exe"),
+            Path("D:/ctf/tools/web/ksubdomain/ksubdomain"),
+            Path("D:/ctf/tools/信息收集/KSubdomain-v2.4.0-windows-amd64/ksubdomain.exe"),
+            Path("D:/ctf/tools/信息收集/KSubdomain-v2.4.0-linux-amd64/ksubdomain"),
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_ksubdomain_command(executable: Path, input_path: Path, config: dict[str, Any]) -> list[str]:
+    command = [str(executable), "verify", "-f", str(input_path)]
+    resolvers = clean_string(config.get("resolvers"))
+    if resolvers:
+        command.extend(["-r", resolvers])
+    return command
+
+
+def parse_ksubdomain_output(output: str, domain: str, max_results: int) -> list[dict[str, Any]]:
+    assets = []
+    for line in output.splitlines():
+        host, ip = parse_ksubdomain_line(line, domain)
+        if not host:
+            continue
+        asset = asset_from_host(host, "ksubdomain", ip=ip)
+        asset["dns_verified"] = True
+        asset["tech"] = {**asset.get("tech", {}), "dns_verified": True}
+        assets.append(asset)
+        if len(assets) >= max_results:
+            break
+    return dedupe_assets(assets, max_results)
+
+
+def parse_ksubdomain_line(line: str, domain: str) -> tuple[str | None, str | None]:
+    cleaned = line.strip()
+    if not cleaned:
+        return None, None
+    host_match = re.search(r"(?i)(?:[a-z0-9-]+\.)+" + re.escape(domain), cleaned)
+    if not host_match:
+        return None, None
+    host = host_match.group(0).lower().strip(".")
+    if not is_related_host(host, domain):
+        return None, None
+    ip_match = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", cleaned)
+    return host, ip_match.group(0) if ip_match else None
+
+
+def merge_ksubdomain_verified_assets(
+    base_assets: list[dict[str, Any]],
+    verified_assets: list[dict[str, Any]],
+    max_results: int,
+) -> list[dict[str, Any]]:
+    verified_by_host = {str(asset.get("host") or "").lower().strip("."): asset for asset in verified_assets}
+    merged = []
+    seen = set()
+    for asset in base_assets:
+        host = str(asset.get("host") or "").lower().strip(".")
+        if not host or host in seen:
+            continue
+        seen.add(host)
+        verified = verified_by_host.get(host)
+        normalized = dict(asset)
+        normalized["host"] = host
+        normalized["dns_verified"] = bool(verified)
+        if verified and verified.get("ip"):
+            normalized["ip"] = verified.get("ip")
+        tech = normalized.get("tech") if isinstance(normalized.get("tech"), dict) else {}
+        normalized["tech"] = {
+            **tech,
+            "dns_verified": bool(verified),
+            "dns_verifier": "ksubdomain" if verified else None,
+        }
+        if verified:
+            source = str(tech.get("discovery_source") or normalized.get("source") or "")
+            normalized["tech"]["discovery_source"] = "+".join(item for item in (source, "ksubdomain") if item)
+        merged.append(normalized)
+        if len(merged) >= max_results:
+            return merged
+    for host, asset in verified_by_host.items():
+        if host in seen:
+            continue
+        normalized = dict(asset)
+        normalized["host"] = host
+        normalized["dns_verified"] = True
+        merged.append(normalized)
+        if len(merged) >= max_results:
+            break
+    return merged
+
+
+def normalize_ksubdomain_config(value: Any) -> dict[str, Any]:
+    config = value if isinstance(value, dict) else {}
+    return {
+        "enabled": bool(config.get("enabled", True)),
+        "mode": str(config.get("mode") or "verify").lower(),
+        "resolvers": clean_string(config.get("resolvers")) or "",
+        "timeout_seconds": max(5, min(int(config.get("timeout_seconds", 60)), 300)),
+        "max_verify": max(1, min(int(config.get("max_verify", 1000)), 5000)),
+    }
 
 
 def normalize_platform_config(value: Any) -> dict[str, dict[str, Any]]:

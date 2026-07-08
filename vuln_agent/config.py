@@ -72,6 +72,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "sources": [
             "crtsh",
             "oneforall",
+            "ksubdomain",
             "hunter",
             "fofa",
             "quake",
@@ -82,8 +83,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "shodan",
         ],
         "max_results": 200,
-        "oneforall_path": "",
+        "oneforall_path": "D:/ctf/tools/信息收集/OneForAll-0.4.5（子域名）/oneforall.py",
+        "ksubdomain_path": "D:/ctf/tools/信息收集/KSubdomain-v2.4.0-windows-amd64/ksubdomain.exe",
+        "ksubdomain": {
+            "enabled": True,
+            "mode": "verify",
+            "resolvers": "",
+            "timeout_seconds": 60,
+            "max_verify": 1000,
+        },
         "platforms": {},
+    },
+    "port_scan": {
+        "masscan_path": "D:/ctf/tools/信息收集/masscan-master/bin/masscan.exe",
+        "nmap_path": "",
+        "default_ports": "web",
+        "masscan_rate": 1000,
+        "timeout_seconds": 180,
     },
 }
 

@@ -73,9 +73,9 @@ def active_recon_node(state: WorkflowState) -> dict[str, Any]:
         return persist_skip(state, "active_recon", "external tools disabled")
     tool_inputs = [
         ("pd_httpx", {"url": state.target}),
-        ("nmap", {"url": state.target}),
+        ("port_scan", {"url": state.target}),
     ]
-    return execute_tools(state, tool_inputs, approved=False)
+    return execute_tools(state, tool_inputs, approved=state.options.approved_active)
 
 
 def crawl_node(state: WorkflowState) -> dict[str, Any]:

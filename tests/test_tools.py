@@ -49,6 +49,7 @@ def test_default_registry_lists_stage3_tools() -> None:
         "nuclei",
         "pd_httpx",
         "playwright_crawl",
+        "port_scan",
         "robots_probe",
         "safe_scan",
         "site_crawl",

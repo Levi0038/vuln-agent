@@ -154,12 +154,14 @@ python -m vuln_agent finding-feedback <run_id> <finding_id> false_positive --not
 
 - 基础探测：`web_probe`、`dns_probe`、`tls_probe`、`robots_probe`、`sitemap_probe`
 - 爬取与接口发现：`site_crawl`、`playwright_crawl`、`katana`、`swagger_probe`
-- 资产扩展：`asset_discovery`
+- 资产扩展：`asset_discovery`，其中 OneForAll 负责枚举候选子域名，ksubdomain 可对候选子域名做 DNS 验证。默认会优先查找 `D:/ctf/tools/信息收集/OneForAll-0.4.5（子域名）/oneforall.py` 和 `D:/ctf/tools/信息收集/KSubdomain-v2.4.0-windows-amd64/ksubdomain.exe`
 - 低风险漏洞验证：`safe_scan`、`advanced_vuln_scan`
 - LLM 设计 payload：`llm_payload_probe`
 - 业务逻辑重放：`business_logic`
-- 外部工具适配：`pd_httpx`、`nmap`、`nuclei`
+- 外部工具适配：`pd_httpx`、`port_scan`、`nmap`、`nuclei`
 - 插件工具：默认加载 `plugins/` 下的工具
+
+`port_scan` 是组合端口扫描工具：优先调用 masscan 快速发现开放端口，再把开放端口交给 nmap 做服务和版本识别；如果 masscan 不可用，会自动降级为 nmap 扫描。扫描结果会统一写入 `assets` 和 `observations`，供后续 LLM 判断 SSH、数据库、RDP、RPC 等非 Web 服务风险。默认 masscan 路径为 `D:/ctf/tools/信息收集/masscan-master/bin/masscan.exe`。
 
 外部工具没有安装时，系统会把失败记录到 `tool_runs` 和报告中，不会让整个任务直接崩溃。
 
